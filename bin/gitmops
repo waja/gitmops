@@ -59,9 +59,11 @@ check_dependencies() {
 }
 
 # The config file is sourced as shell code: refuse one somebody else could edit.
+# Checks the already opened descriptor (fd 8), not the path, so the file cannot
+# be swapped between the check and the source.
 check_config_safe() {
   local st owner mode
-  st=$(stat -L -c '%u %a' "$1") || die "cannot stat config file: $1"
+  st=$(stat -L -c '%u %a' /dev/fd/8) || die "cannot stat config file: $1"
   read -r owner mode <<<"$st"
   # Root only trusts root; other users also trust their own files.
   if ((owner != 0 && owner != EUID)); then
@@ -81,9 +83,11 @@ load_config() {
   HOST_NAME=""
   STACK_ORDER_FIRST="traefik watchtower"
   if [[ -f $CONFIG_FILE ]]; then
+    exec 8<"$CONFIG_FILE" || die "cannot open config file: $CONFIG_FILE"
     check_config_safe "$CONFIG_FILE"
     # shellcheck source=/dev/null
-    source "$CONFIG_FILE"
+    source /dev/fd/8
+    exec 8<&-
   elif [[ $CONFIG_EXPLICIT -eq 1 ]]; then
     die "config file not found: $CONFIG_FILE"
   fi
