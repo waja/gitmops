@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake logger: appends the message (everything after "--") to $LOGGER_LOG.
+while [[ $# -gt 0 && $1 != -- ]]; do shift; done
+shift
+echo "$*" >>"${LOGGER_LOG:?}"

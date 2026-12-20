@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# gitmops - Your stacks, swept into shape.
+# Pull-based reconciler for Docker Compose stacks (reconciler core).
+set -euo pipefail
+
+CONFIG_FILE="/etc/gitmops/gitmops.conf"
+CONFIG_EXPLICIT=0
+
+usage() {
+  cat <<'USAGE'
+gitmops - Your stacks, swept into shape.
+
+Usage: gitmops [-c FILE] [COMMAND]
+
+Commands:
+  run        fetch the repo and reconcile this host (default)
+  status     show repo state and per-stack state
+  dry-run    show what "run" would do, using the local clone; changes nothing
+  adopt      record the current repo state as deployed, restart nothing
+
+Options:
+  -c, --config FILE   config file (default: /etc/gitmops/gitmops.conf)
+  -h, --help          show this help
+USAGE
+}
+
+die() {
+  echo "gitmops: $*" >&2
+  exit 1
+}
+
+# One line per event into the journal. Never fails the caller.
+log() {
+  logger -t gitmops -- "$*" 2>/dev/null || true
+}
+
+now() {
+  date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+load_config() {
+  REPO_URL=""
+  BRANCH="main"
+  STATE_DIR="/var/lib/gitmops"
+  REPO_DIR=""
+  STACK_ROOT="/srv/docker"
+  HOST_NAME=""
+  STACK_ORDER_FIRST="traefik watchtower"
+  if [[ -f $CONFIG_FILE ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+  elif [[ $CONFIG_EXPLICIT -eq 1 ]]; then
+    die "config file not found: $CONFIG_FILE"
+  fi
+  : "${HOST_NAME:=$(hostname -s)}"
+  : "${REPO_DIR:=$STATE_DIR/repo}"
+}
+
+g() {
+  git -C "$REPO_DIR" "$@"
+}
+
+have_repo() {
+  [[ -d $REPO_DIR/.git ]]
+}
+
+# ---- state -----------------------------------------------------------------
+
+state_file() {
+  echo "$STATE_DIR/state/$1.json"
+}
+
+# Print one field of a stack's state file, empty if file or field is missing.
+state_get() {
+  local f
+  f=$(state_file "$1")
+  if [[ -f $f ]]; then
+    jq -r --arg k "$2" '.[$k] // empty' "$f"
+  fi
+}
+
+# Write a fresh state file: stack status tree commit
+state_write() {
+  local f tmp
+  f=$(state_file "$1")
+  mkdir -p "${f%/*}"
+  tmp=$(mktemp "$f.XXXXXX")
+  jq -n --arg stack "$1" --arg status "$2" --arg tree "$3" --arg commit "$4" \
+    --arg time "$(now)" \
+    '{stack: $stack, status: $status, tree: $tree, commit: $commit, time: $time}' >"$tmp"
+  mv -f "$tmp" "$f"
+}
+
+# Change only status and time of an existing state file: stack status
+state_set_status() {
+  local f tmp
+  f=$(state_file "$1")
+  tmp=$(mktemp "$f.XXXXXX")
+  jq --arg s "$2" --arg t "$(now)" '.status = $s | .time = $t' "$f" >"$tmp"
+  mv -f "$tmp" "$f"
+}
+
+# Repo-level status (ok, fetch_failed) lives in state/_repo.json.
+repo_status_write() {
+  local f tmp head=""
+  f=$(state_file _repo)
+  mkdir -p "${f%/*}"
+  if have_repo; then
+    head=$(g rev-parse HEAD 2>/dev/null || true)
+  fi
+  tmp=$(mktemp "$f.XXXXXX")
+  jq -n --arg status "$1" --arg head "$head" --arg time "$(now)" \
+    '{status: $status, head: $head, time: $time}' >"$tmp"
+  mv -f "$tmp" "$f"
+}
+
+# ---- git -------------------------------------------------------------------
+
+# Clone or fast-forward the local repo. Never merges, never touches stacks.
+sync_repo() {
+  mkdir -p "$STATE_DIR"
+  if ! have_repo; then
+    [[ -n $REPO_URL ]] || die "REPO_URL is not set"
+    if ! git clone --quiet --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>/dev/null; then
+      repo_status_write fetch_failed
+      log "error: clone failed, status=fetch_failed"
+      echo "gitmops: clone of $REPO_URL failed" >&2
+      return 1
+    fi
+  elif ! g fetch --quiet origin "$BRANCH" 2>/dev/null ||
+    ! g merge --ff-only --quiet FETCH_HEAD 2>/dev/null; then
+    repo_status_write fetch_failed
+    log "error: fetch or fast-forward failed, status=fetch_failed"
+    echo "gitmops: fetch or fast-forward failed" >&2
+    return 1
+  fi
+  repo_status_write ok
+}
+
+# Stacks of this host: STACK_ORDER_FIRST first (if present), then the rest A-Z.
+repo_stacks() {
+  local p s
+  local -a names=() first=()
+  local -A present=()
+  while IFS= read -r p; do
+    [[ -n $p ]] && names+=("${p##*/}")
+  done < <(g ls-tree -d --name-only HEAD "hosts/$HOST_NAME/")
+  for s in "${names[@]}"; do
+    present[$s]=1
+  done
+  read -ra first <<<"$STACK_ORDER_FIRST"
+  for s in "${first[@]}"; do
+    if [[ -n ${present[$s]:-} ]]; then
+      echo "$s"
+      unset "present[$s]"
+    fi
+  done
+  if ((${#present[@]} > 0)); then
+    printf '%s\n' "${!present[@]}" | LC_ALL=C sort
+  fi
+}
+
+# Print "stack<TAB>action": new, changed, unchanged, held or orphan.
+plan() {
+  local s tree old st f name
+  local -a stacks=()
+  local -A in_repo=()
+  mapfile -t stacks < <(repo_stacks)
+  for s in "${stacks[@]}"; do
+    in_repo[$s]=1
+    tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
+    old=$(state_get "$s" tree)
+    st=$(state_get "$s" status)
+    if [[ -z $old ]]; then
+      printf '%s\tnew\n' "$s"
+    elif [[ $st == held && $(state_get "$s" held_tree) == "$tree" ]]; then
+      printf '%s\theld\n' "$s"
+    elif [[ $old == "$tree" ]]; then
+      printf '%s\tunchanged\n' "$s"
+    else
+      printf '%s\tchanged\n' "$s"
+    fi
+  done
+  for f in "$STATE_DIR"/state/*.json; do
+    [[ -e $f ]] || continue
+    name=$(basename "$f" .json)
+    [[ $name == _* || -n ${in_repo[$name]:-} ]] && continue
+    printf '%s\torphan\n' "$name"
+  done
+}
+
+# ---- commands --------------------------------------------------------------
+
+acquire_lock() {
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_DIR/gitmops.lock"
+  flock -n 9
+}
+
+need_repo() {
+  have_repo || die "no local clone at $REPO_DIR; run 'gitmops run' first"
+}
+
+cmd_run() {
+  local s act pending=0
+  acquire_lock || exit 0
+  sync_repo || exit 1
+  while IFS=$'\t' read -r s act; do
+    case $act in
+      new | changed) pending=$((pending + 1)) ;;
+      orphan)
+        if [[ $(state_get "$s" status) != orphan ]]; then
+          state_set_status "$s" orphan
+          log "stack=$s status=orphan (not in repo, left untouched)"
+        fi
+        ;;
+    esac
+  done < <(plan)
+  if ((pending > 0)); then
+    log "error: $pending stack(s) need deploying, deploy is not implemented yet"
+    die "$pending stack(s) need deploying, but deploy is not implemented yet"
+  fi
+}
+
+cmd_dry_run() {
+  local s act
+  need_repo
+  while IFS=$'\t' read -r s act; do
+    case $act in
+      new | changed) echo "$s: would deploy ($act)" ;;
+      held) echo "$s: held, would skip" ;;
+      orphan) echo "$s: orphan, would warn only (not stopped, not removed)" ;;
+      *) echo "$s: unchanged" ;;
+    esac
+  done < <(plan)
+}
+
+cmd_status() {
+  local s act st since f name head repo_st
+  repo_st=$(state_get _repo status)
+  head=$(state_get _repo head)
+  echo "repo: ${repo_st:-unknown} ${head:+(head ${head:0:7})}"
+  printf '%-20s %-12s %-10s %s\n' STACK STATE PLAN SINCE
+  if have_repo; then
+    while IFS=$'\t' read -r s act; do
+      st=$(state_get "$s" status)
+      since=$(state_get "$s" time)
+      printf '%-20s %-12s %-10s %s\n' "$s" "${st:--}" "$act" "${since:--}"
+    done < <(plan)
+  else
+    for f in "$STATE_DIR"/state/*.json; do
+      [[ -e $f ]] || continue
+      name=$(basename "$f" .json)
+      [[ $name == _* ]] && continue
+      printf '%-20s %-12s %-10s %s\n' "$name" "$(state_get "$name" status)" - "$(state_get "$name" time)"
+    done
+  fi
+}
+
+# Record the repo's current state as deployed for stacks that exist locally.
+cmd_adopt() {
+  local s tree commit
+  acquire_lock || die "another gitmops run is active"
+  sync_repo || exit 1
+  commit=$(g rev-parse HEAD)
+  while IFS= read -r s; do
+    if [[ -d $STACK_ROOT/$s ]]; then
+      tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
+      state_write "$s" ok "$tree" "$commit"
+      log "stack=$s adopted tree=${tree:0:7} commit=${commit:0:7}"
+      echo "adopted $s"
+    else
+      echo "skipped $s (not present in $STACK_ROOT)"
+    fi
+  done < <(repo_stacks)
+}
+
+main() {
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      -c | --config)
+        [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+        CONFIG_FILE=$2
+        CONFIG_EXPLICIT=1
+        shift 2
+        ;;
+      -*)
+        usage >&2
+        exit 2
+        ;;
+      *) break ;;
+    esac
+  done
+  local cmd=${1:-run}
+  case $cmd in
+    run | status | dry-run | adopt) ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+  load_config
+  case $cmd in
+    run) cmd_run ;;
+    status) cmd_status ;;
+    dry-run) cmd_dry_run ;;
+    adopt) cmd_adopt ;;
+  esac
+}
+
+main "$@"

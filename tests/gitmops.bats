@@ -1,0 +1,196 @@
+#!/usr/bin/env bats
+
+load test_helper
+
+@test "--help prints usage, exits 0 and creates nothing" {
+  run gm --help
+  [ "$status" -eq 0 ]
+  [[ $output == *"Your stacks, swept into shape."* ]]
+  [ ! -e "$STATE_DIR" ]
+}
+
+@test "unknown command exits 2" {
+  run gm frobnicate
+  [ "$status" -eq 2 ]
+}
+
+@test "missing explicit config file is an error" {
+  run "$BATS_TEST_DIRNAME/../bin/gitmops" -c "$T/nope.conf" status
+  [ "$status" -eq 1 ]
+}
+
+@test "dry-run without local clone fails and creates nothing" {
+  run gm dry-run
+  [ "$status" -eq 1 ]
+  [ ! -e "$STATE_DIR" ]
+}
+
+@test "adopt records stacks present on the host and skips absent ones" {
+  add_stack app
+  add_stack other
+  commit_push init
+  host_has app
+  run gm adopt
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .status "$STATE_DIR/state/app.json")" = ok ]
+  [ "$(jq -r .tree "$STATE_DIR/state/app.json")" = "$(git -C "$WORK" rev-parse HEAD:hosts/host01/app)" ]
+  [ ! -e "$STATE_DIR/state/other.json" ]
+}
+
+@test "adopt leaves the stack directory untouched" {
+  add_stack app
+  commit_push init
+  host_has app
+  echo secret >"$STACK_ROOT/app/secrets.env"
+  before=$(find "$STACK_ROOT" -printf '%p %s %T@\n' | sort)
+  gm adopt
+  after=$(find "$STACK_ROOT" -printf '%p %s %T@\n' | sort)
+  [ "$before" = "$after" ]
+}
+
+@test "run is a no-op when nothing changed" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  run gm run
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "only the changed stack is planned" {
+  add_stack app
+  add_stack db
+  commit_push init
+  host_has app
+  host_has db
+  gm adopt
+  add_stack app v2
+  commit_push "change app"
+  run gm run
+  [ "$status" -eq 1 ]
+  run gm dry-run
+  [[ $output == *"app: would deploy (changed)"* ]]
+  [[ $output == *"db: unchanged"* ]]
+}
+
+@test "new stacks are planned in priority order, then alphabetical" {
+  for s in zeta alpha watchtower traefik; do add_stack "$s"; done
+  commit_push init
+  gm adopt
+  run gm dry-run
+  names=$(echo "$output" | grep 'would deploy (new)' | cut -d: -f1 | paste -sd' ')
+  [ "$names" = "traefik watchtower alpha zeta" ]
+}
+
+@test "missing priority stack is skipped without error" {
+  add_stack alpha
+  commit_push init
+  gm adopt
+  run gm dry-run
+  [ "$status" -eq 0 ]
+  [[ $output == *"alpha: would deploy (new)"* ]]
+}
+
+@test "removed stack becomes orphan and is left alone" {
+  add_stack app
+  add_stack gone
+  commit_push init
+  host_has app
+  host_has gone
+  gm adopt
+  git -C "$WORK" rm -rq hosts/host01/gone
+  commit_push "remove gone"
+  run gm run
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .status "$STATE_DIR/state/gone.json")" = orphan ]
+  [ -d "$STACK_ROOT/gone/data" ]
+  run gm dry-run
+  [[ $output == *"gone: orphan"* ]]
+}
+
+@test "unreachable remote gives fetch_failed and keeps stack state" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  before=$(cat "$STATE_DIR/state/app.json")
+  rm -rf "$ORIGIN"
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(jq -r .status "$STATE_DIR/state/_repo.json")" = fetch_failed ]
+  [ "$(cat "$STATE_DIR/state/app.json")" = "$before" ]
+}
+
+@test "diverged local clone is not merged" {
+  add_stack app
+  commit_push init
+  gm adopt
+  git -C "$STATE_DIR/repo" -c user.name=x -c user.email=x@example.org commit -q --allow-empty -m local
+  add_stack app v2
+  commit_push "remote change"
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(jq -r .status "$STATE_DIR/state/_repo.json")" = fetch_failed ]
+}
+
+@test "a held stack with unchanged tree is skipped" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  tree=$(git -C "$WORK" rev-parse HEAD:hosts/host01/app)
+  jq --arg t "$tree" '.status = "held" | .held_tree = $t | .tree = "old"' \
+    "$STATE_DIR/state/app.json" >"$T/held.json"
+  mv "$T/held.json" "$STATE_DIR/state/app.json"
+  run gm dry-run
+  [[ $output == *"app: held, would skip"* ]]
+}
+
+@test "a second run exits silently while the lock is held" {
+  add_stack app
+  commit_push init
+  mkdir -p "$STATE_DIR"
+  (flock 9; sleep 5) 9>"$STATE_DIR/gitmops.lock" &
+  holder=$!
+  sleep 0.3
+  run gm run
+  kill "$holder"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -e "$STATE_DIR/repo" ]
+}
+
+@test "dry-run and status change nothing" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  add_stack app v2
+  commit_push change
+  gm run || true
+  before=$(snapshot)
+  run gm dry-run
+  [ "$status" -eq 0 ]
+  run gm status
+  [ "$status" -eq 0 ]
+  [ "$before" = "$(snapshot)" ]
+}
+
+@test "status lists stacks with state and plan" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  run gm status
+  [[ $output == *"repo: ok"* ]]
+  [[ $output == *"app"*"ok"*"unchanged"* ]]
+}
+
+@test "journal lines carry the stack name" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  grep -q 'stack=app adopted' "$LOGGER_LOG"
+}
