@@ -23,6 +23,8 @@ STACK_ROOT="$STACK_ROOT"
 STATE_DIR="$STATE_DIR"
 HOST_NAME="host01"
 CONF
+  # gitmops refuses config files that group or others can write.
+  chmod 600 "$T/gitmops.conf"
 }
 
 teardown() {

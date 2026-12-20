@@ -34,6 +34,10 @@ can mount host paths, publish ports and run privileged containers. Therefore:
   you configure and on who is allowed to write to the branch. Use SSH or HTTPS
   for `REPO_URL`: gitmops passes the URL to Git unchanged and does not reject
   unauthenticated schemes such as `http://` or `git://`.
+- The config file is sourced as shell code. gitmops refuses it unless it is
+  owned by root (or by the invoking user) and not writable by group or others.
+  Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
+  ignored.
 
 ## What counts as a vulnerability
 

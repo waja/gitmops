@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # gitmops configuration. Copy to /etc/gitmops/gitmops.conf and adjust.
 # The file is sourced by bash: plain KEY=value, no spaces around "=".
+# It is code. gitmops refuses it unless it is owned by root (or by the user
+# running gitmops) and not writable by group or others: chown root:root, chmod 0600.
 
 # --- Git source (stacks repo) ---
 REPO_URL="git@example.org:infra/stacks.git"
