@@ -26,7 +26,7 @@ a stack would need deploying, so do not enable the timer yet. See
 
 - Developed on Debian 13; needs bash 4.4 or newer.
 - Today: git, jq, flock (util-linux), logger and hostname.
-- Planned for deployment: Docker with the Compose v2 plugin, and rsync.
+- Planned for deployment: Docker with the Compose v2 plugin, rsync, and curl (for the optional Pushover notifications).
 
 ## Security
 
