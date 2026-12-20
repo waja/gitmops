@@ -134,19 +134,6 @@ load test_helper
   [ "$(jq -r .status "$STATE_DIR/state/_repo.json")" = fetch_failed ]
 }
 
-@test "a held stack with unchanged tree is skipped" {
-  add_stack app
-  commit_push init
-  host_has app
-  gm adopt
-  tree=$(git -C "$WORK" rev-parse HEAD:hosts/host01/app)
-  jq --arg t "$tree" '.status = "held" | .held_tree = $t | .tree = "old"' \
-    "$STATE_DIR/state/app.json" >"$T/held.json"
-  mv "$T/held.json" "$STATE_DIR/state/app.json"
-  run gm dry-run
-  [[ $output == *"app: held, would skip"* ]]
-}
-
 @test "a second run exits silently while the lock is held" {
   add_stack app
   commit_push init
@@ -193,4 +180,51 @@ load test_helper
   host_has app
   gm adopt
   grep -q 'stack=app adopted' "$LOGGER_LOG"
+}
+
+@test "orphan that returns unchanged is no longer orphan" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  git -C "$WORK" rm -rq hosts/host01/app
+  commit_push "remove app"
+  gm run
+  [ "$(jq -r .status "$STATE_DIR/state/app.json")" = orphan ]
+  add_stack app
+  commit_push "bring app back"
+  run gm run
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .status "$STATE_DIR/state/app.json")" = ok ]
+  run gm dry-run
+  [[ $output == *"app: unchanged"* ]]
+}
+
+@test "orphan that returns changed is planned for deploy" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  git -C "$WORK" rm -rq hosts/host01/app
+  commit_push "remove app"
+  gm run
+  add_stack app v2
+  commit_push "bring app back changed"
+  run gm run
+  [ "$status" -eq 1 ]
+  run gm dry-run
+  [[ $output == *"app: would deploy (changed)"* ]]
+}
+
+@test "git errors while planning fail instead of reporting orphans" {
+  add_stack app
+  commit_push init
+  host_has app
+  gm adopt
+  rm -rf "$STATE_DIR/repo/.git/objects"
+  run gm dry-run
+  [ "$status" -ne 0 ]
+  [[ $output != *orphan* ]]
+  run gm status
+  [ "$status" -ne 0 ]
 }

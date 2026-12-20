@@ -2,6 +2,8 @@
 # gitmops - Your stacks, swept into shape.
 # Pull-based reconciler for Docker Compose stacks (reconciler core).
 set -euo pipefail
+# Let command substitutions fail on errors too, so git failures are not swallowed.
+shopt -s inherit_errexit
 
 CONFIG_FILE="/etc/gitmops/gitmops.conf"
 CONFIG_EXPLICIT=0
@@ -139,12 +141,13 @@ sync_repo() {
 
 # Stacks of this host: STACK_ORDER_FIRST first (if present), then the rest A-Z.
 repo_stacks() {
-  local p s
+  local p s listing
   local -a names=() first=()
   local -A present=()
+  listing=$(g ls-tree -d --name-only HEAD "hosts/$HOST_NAME/")
   while IFS= read -r p; do
     [[ -n $p ]] && names+=("${p##*/}")
-  done < <(g ls-tree -d --name-only HEAD "hosts/$HOST_NAME/")
+  done <<<"$listing"
   for s in "${names[@]}"; do
     present[$s]=1
   done
@@ -160,21 +163,21 @@ repo_stacks() {
   fi
 }
 
-# Print "stack<TAB>action": new, changed, unchanged, held or orphan.
+# Print "stack<TAB>action": new, changed, unchanged or orphan.
 plan() {
-  local s tree old st f name
+  local s tree old f name listing
   local -a stacks=()
   local -A in_repo=()
-  mapfile -t stacks < <(repo_stacks)
+  listing=$(repo_stacks)
+  if [[ -n $listing ]]; then
+    mapfile -t stacks <<<"$listing"
+  fi
   for s in "${stacks[@]}"; do
     in_repo[$s]=1
     tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
     old=$(state_get "$s" tree)
-    st=$(state_get "$s" status)
     if [[ -z $old ]]; then
       printf '%s\tnew\n' "$s"
-    elif [[ $st == held && $(state_get "$s" held_tree) == "$tree" ]]; then
-      printf '%s\theld\n' "$s"
     elif [[ $old == "$tree" ]]; then
       printf '%s\tunchanged\n' "$s"
     else
@@ -202,12 +205,21 @@ need_repo() {
 }
 
 cmd_run() {
-  local s act pending=0
+  local s act pending=0 lines
   acquire_lock || exit 0
   sync_repo || exit 1
+  lines=$(plan)
   while IFS=$'\t' read -r s act; do
+    [[ -n $s ]] || continue
     case $act in
       new | changed) pending=$((pending + 1)) ;;
+      unchanged)
+        # A stack that came back unchanged after being orphaned is fine again.
+        if [[ $(state_get "$s" status) == orphan ]]; then
+          state_set_status "$s" ok
+          log "stack=$s status=ok (back in repo, unchanged)"
+        fi
+        ;;
       orphan)
         if [[ $(state_get "$s" status) != orphan ]]; then
           state_set_status "$s" orphan
@@ -215,7 +227,7 @@ cmd_run() {
         fi
         ;;
     esac
-  done < <(plan)
+  done <<<"$lines"
   if ((pending > 0)); then
     log "error: $pending stack(s) need deploying, deploy is not implemented yet"
     die "$pending stack(s) need deploying, but deploy is not implemented yet"
@@ -223,30 +235,33 @@ cmd_run() {
 }
 
 cmd_dry_run() {
-  local s act
+  local s act lines
   need_repo
+  lines=$(plan)
   while IFS=$'\t' read -r s act; do
+    [[ -n $s ]] || continue
     case $act in
       new | changed) echo "$s: would deploy ($act)" ;;
-      held) echo "$s: held, would skip" ;;
       orphan) echo "$s: orphan, would warn only (not stopped, not removed)" ;;
       *) echo "$s: unchanged" ;;
     esac
-  done < <(plan)
+  done <<<"$lines"
 }
 
 cmd_status() {
-  local s act st since f name head repo_st
+  local s act st since f name head repo_st lines
   repo_st=$(state_get _repo status)
   head=$(state_get _repo head)
   echo "repo: ${repo_st:-unknown} ${head:+(head ${head:0:7})}"
   printf '%-20s %-12s %-10s %s\n' STACK STATE PLAN SINCE
   if have_repo; then
+    lines=$(plan)
     while IFS=$'\t' read -r s act; do
+      [[ -n $s ]] || continue
       st=$(state_get "$s" status)
       since=$(state_get "$s" time)
       printf '%-20s %-12s %-10s %s\n' "$s" "${st:--}" "$act" "${since:--}"
-    done < <(plan)
+    done <<<"$lines"
   else
     for f in "$STATE_DIR"/state/*.json; do
       [[ -e $f ]] || continue
