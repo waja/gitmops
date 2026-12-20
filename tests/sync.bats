@@ -181,6 +181,8 @@ if [[ \$* == *--safe-links* ]]; then
   echo junk >"\${@: -1}partial"
   exit 23
 fi
+# BREAK_RESTORE=1: the restore call fails as well
+[[ -n \${BREAK_RESTORE:-} && \$* == *--delete* ]] && exit 23
 exec $(command -v rsync) "\$@"
 FAKE
   chmod +x "$T/fakebin/rsync"
@@ -241,4 +243,35 @@ FAKE
   run gmfn sync_stack_files app
   [ "$status" -eq 0 ]
   [ "$(readlink "$STACK_ROOT/app/.env")" = somewhere-else ]
+}
+
+@test "a failed restore is reported as such, not as restored" {
+  prepare v1
+  gmfn sync_stack_files app
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  break_rsync
+  BREAK_RESTORE=1 run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"restoring the previous files failed"* ]]
+  [[ $output != *"previous files restored"* ]]
+  # first sync, nothing to restore from
+  rm -rf "$STACK_ROOT/app"
+  BREAK_RESTORE=1 run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"restoring the previous files failed"* ]]
+  [[ $output != *"previous files restored"* ]]
+}
+
+@test "a symlinked STATE_DIR is refused before anything is created in it" {
+  prepare
+  mkdir -p "$T/elsewhere"
+  rm -rf "$STATE_DIR"
+  ln -s "$T/elsewhere" "$STATE_DIR"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"STATE_DIR"*"symlink"* ]]
+  [ -z "$(ls -A "$T/elsewhere")" ]
+  [ ! -e "$STACK_ROOT/app" ]
 }

@@ -265,13 +265,20 @@ ensure_link() {
 # stack directory stay untouched. The previous files are saved first and put
 # back if the copy fails half way.
 sync_stack_files() {
-  local stack=$1 stack_dir tree tmp backup_root backup="" rc=0
+  local stack=$1 stack_dir tree tmp backup_root backup="" restore_src rc=0
   # rsync --delete runs below: never trust the caller with the name or the root.
   [[ $stack =~ $STACK_NAME_RE ]] || die "refusing to sync invalid stack name ${stack@Q}"
   [[ -n $STACK_ROOT && $STACK_ROOT == /* ]] || die "STACK_ROOT must be an absolute path"
+  # STACK_ROOT itself may be a symlink (e.g. /srv/docker on another disk), see SECURITY.md.
   stack_dir=$STACK_ROOT/$stack
   if [[ -L $stack_dir || -L $stack_dir/container.conf ]]; then
     echo "gitmops: $stack_dir or its container.conf is a symlink, refusing to sync" >&2
+    return 1
+  fi
+  # Before anything is created in it: a symlinked STATE_DIR would redirect the
+  # temp files, backups and prune below.
+  if [[ -L $STATE_DIR ]]; then
+    echo "gitmops: STATE_DIR $STATE_DIR is a symlink, refusing to sync" >&2
     return 1
   fi
   tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
@@ -287,9 +294,9 @@ sync_stack_files() {
   mkdir -p "$stack_dir/container.conf"
   if [[ -n $(ls -A "$stack_dir/container.conf") ]]; then
     backup_root=$STATE_DIR/backups/$stack
-    if [[ -L $STATE_DIR || -L $STATE_DIR/backups || -L $backup_root ]]; then
+    if [[ -L $STATE_DIR/backups || -L $backup_root ]]; then
       rm -rf -- "${tmp:?}"
-      echo "gitmops: $STATE_DIR, its backups or $backup_root is a symlink, refusing to back up" >&2
+      echo "gitmops: $STATE_DIR/backups or $backup_root is a symlink, refusing to back up" >&2
       return 1
     fi
     (umask 077 && mkdir -p "$backup_root")
@@ -308,12 +315,15 @@ sync_stack_files() {
     # empty directory if there was none).
     if [[ -z $backup ]]; then
       mkdir -p "$tmp/empty"
-      rsync -a --delete "$tmp/empty/" "$stack_dir/container.conf/" || true
+      restore_src=$tmp/empty
     else
-      rsync -a --checksum --no-owner --no-group --delete "$backup/container.conf/" "$stack_dir/container.conf/" ||
-        echo "gitmops: restoring $stack_dir/container.conf from $backup failed" >&2
+      restore_src=$backup/container.conf
     fi
-    echo "gitmops: copying files of stack $stack failed, previous files restored" >&2
+    if rsync -a --checksum --no-owner --no-group --delete "$restore_src/" "$stack_dir/container.conf/"; then
+      echo "gitmops: copying files of stack $stack failed, previous files restored" >&2
+    else
+      echo "gitmops: copying files of stack $stack failed and restoring the previous files failed too, $stack_dir/container.conf may be inconsistent${backup:+ (saved copy: $backup/container.conf)}" >&2
+    fi
   fi
   rm -rf -- "${tmp:?}"
   ((rc == 0)) || return 1
