@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # AGENTS.md
 
 The global guidelines in
@@ -47,11 +48,12 @@ Always write the name as `gitmops` (lowercase, ASCII).
 
 ## Security
 
-- This repository is public. Everything committed is visible to everyone: code,
-  docs, commit messages, issues and pull requests, test fixtures, example
-  configs and Git history. History cannot be cleaned up afterwards; whatever
-  was committed counts as published. When in doubt, ask before committing, and
-  check `git diff --staged` for private data before every commit.
+- Treat everything in this repository as publicly visible, whatever its current
+  visibility setting. That covers code, docs, commit messages, issues and pull
+  requests, test fixtures, example configs and Git history. History cannot be
+  cleaned up afterwards; whatever was committed counts as published. When in
+  doubt, ask before committing, and check `git diff --staged` for private data
+  before every commit.
 - Do not commit real hostnames, domains, IP addresses, email addresses,
   credentials, tokens, keys or real stack configuration. Use placeholders such
   as `example.org`, `host01`, `192.0.2.0/24` and `user@example.org`.
@@ -62,3 +64,13 @@ Always write the name as `gitmops` (lowercase, ASCII).
 
 Everything in the repository is English. Messages and logs are factual and
 precise. Humour is limited to the README, the tagline and `--help`.
+
+The one exception is `CLAUDE.md`, the maintainer's working briefing for Claude
+Code, which is written in German. The exception covers only that file; code,
+documentation, commit messages, issues and pull requests stay English.
+
+## License
+
+GPL-3.0-or-later, see `LICENSE`. Files that can carry comments start with
+`SPDX-License-Identifier: GPL-3.0-or-later` (below the shebang in scripts). No
+copyright lines are added.
