@@ -112,3 +112,16 @@ compose() {
   [ "$status" -eq 99 ]
   grep -q 'compose -f' "$DOCKER_LOG"
 }
+
+@test "a script with something other than an exit code fails loudly" {
+  docker_script app up oops
+  run compose app up -d
+  [ "$status" -eq 99 ]
+  [[ $output == *"bad exit code 'oops'"* ]]
+  docker_script app up 256
+  run compose app up -d
+  [ "$status" -eq 99 ]
+  docker_script app up ""
+  run compose app up -d
+  [ "$status" -eq 99 ]
+}

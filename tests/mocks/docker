@@ -11,7 +11,10 @@
 #   <subcommand>           the same for every stack, used if there is no per-stack file
 # Each call consumes the first line; the last line stays and repeats. Without a
 # file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
-# Anything but "docker compose ..." fails with 99 so unexpected calls are loud.
+# Anything but "docker compose ..." fails with 99 so unexpected calls are loud, and
+# so does a script file with something other than 0-255 in it.
+# Not safe for parallel calls (the scripts are consumed without a lock); gitmops
+# calls docker one command at a time.
 set -euo pipefail
 : "${DOCKER_LOG:?}" "${DOCKER_MOCK_DIR:?}"
 
@@ -66,7 +69,11 @@ script="$DOCKER_MOCK_DIR/$stack.$sub"
 code=0
 if [[ -f $script ]]; then
   mapfile -t lines <"$script"
-  code=${lines[0]:-0}
+  code=${lines[0]-}
+  if [[ ! $code =~ ^[0-9]+$ ]] || ((code > 255)); then
+    echo "docker mock: bad exit code ${code@Q} in $script" >&2
+    exit 99
+  fi
   if ((${#lines[@]} > 1)); then
     printf '%s\n' "${lines[@]:1}" >"$script"
   fi
