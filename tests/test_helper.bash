@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Shared setup for the bats tests. Everything lives under /tmp/mopstest.
 
 setup() {

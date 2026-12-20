@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Install gitmops files. Does not enable or start anything.
 # DESTDIR may be set to install into a staging directory.
 set -euo pipefail
