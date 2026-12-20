@@ -40,5 +40,6 @@ done
 install -m 0644 "$src/etc/gitmops.conf.example" "$dest/etc/gitmops/"
 install -m 0600 "$src/etc/secrets.example" "$dest/etc/gitmops/"
 
-echo "Installed. Copy /etc/gitmops/gitmops.conf.example to gitmops.conf, then run:"
-echo "  systemctl daemon-reload && systemctl enable --now gitmops.timer"
+echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"
+echo "enable gitmops.timer. To try 'gitmops adopt', 'dry-run' and 'status', copy"
+echo "/etc/gitmops/gitmops.conf.example to gitmops.conf and adjust it."

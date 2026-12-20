@@ -3,7 +3,30 @@
 
 **Your stacks, swept into shape.**
 
-gitmops is a project for managing your stacks with a GitOps-oriented workflow.
+gitmops is not a Docker orchestrator, not a management platform and not a
+replacement for Portainer or Komodo. It does one thing: keep Docker Compose
+stacks in line with the state defined in Git. A systemd timer runs it on each
+host, it compares the host's directory in a Git repository with what was last
+deployed, and (once implemented) redeploys what changed.
+
+## Status
+
+Pre-alpha, not usable for deployments yet.
+
+Works today: `gitmops dry-run`, `status` and `adopt`, and `gitmops run` up to
+the planning step (fast-forward-only fetch, per-stack change detection, orphan
+detection).
+
+Not implemented yet: deploy, health gate, rollback, hold, mail and Pushover
+notifications, the Icinga plugin. `gitmops run` exits with an error as soon as
+a stack would need deploying, so do not enable the timer yet. See
+`gitmops --help` for the commands.
+
+## Requirements
+
+- Developed on Debian 13; needs bash 4.4 or newer.
+- Today: git, jq, flock (util-linux), logger and hostname.
+- Planned for deployment: Docker with the Compose v2 plugin, rsync, and curl (for the optional Pushover notifications).
 
 ## Security
 

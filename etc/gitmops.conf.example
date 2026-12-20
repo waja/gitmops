@@ -21,6 +21,7 @@ HOST_NAME=""
 # --- Deploy ---
 # Stacks deployed first, in this order. Missing ones are skipped.
 STACK_ORDER_FIRST="traefik watchtower"
+# Not implemented yet: WAIT_TIMEOUT, GRACE_SECONDS and BACKUP_KEEP are ignored.
 # Seconds to wait for containers to become healthy (docker compose up --wait-timeout).
 WAIT_TIMEOUT=120
 # Seconds a container without healthcheck must stay running without restarts.
@@ -29,11 +30,12 @@ GRACE_SECONDS=15
 BACKUP_KEEP=3
 
 # --- Notifications (both off by default) ---
+# Not implemented yet: all MAIL_* and PUSHOVER_* options are ignored.
 # Event names: ok, failed, rolled_back
 MAIL_ENABLED=0
 MAIL_TO="user@example.org"
 MAIL_EVENTS="ok failed rolled_back"
 
-# Token and user key are read from ${CONF_DIR}/secrets (mode 0600), see secrets.example.
+# Token and user key are read from /etc/gitmops/secrets (mode 0600), see secrets.example.
 PUSHOVER_ENABLED=0
 PUSHOVER_EVENTS="failed rolled_back"
