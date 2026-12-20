@@ -1,8 +1,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Shared setup for the bats tests. Everything lives under /tmp/mopstest.
 
+# /tmp is shared, so do not trust a pre-existing /tmp/mopstest blindly: it must be a
+# real directory (not a symlink), owned by us or root, and not writable by others.
+# Usage: mopstest_root DIR
+mopstest_root() {
+  local root=$1 st owner mode
+  if [[ ! -e $root && ! -L $root ]]; then
+    mkdir -m 700 "$root"
+  fi
+  if [[ -L $root || ! -d $root ]]; then
+    echo "$root must be a real directory, not a symlink" >&2
+    return 1
+  fi
+  st=$(stat -c '%u %a' "$root")
+  read -r owner mode <<<"$st"
+  if ((owner != EUID && owner != 0)); then
+    echo "$root is owned by uid $owner, expected $EUID" >&2
+    return 1
+  fi
+  if ((8#$mode & 8#022)); then
+    echo "$root is writable by group or others (mode $mode); run: chmod 700 $root" >&2
+    return 1
+  fi
+}
+
 setup() {
-  mkdir -p /tmp/mopstest
+  mopstest_root /tmp/mopstest
   T=$(mktemp -d -p /tmp/mopstest)
   export T
   export PATH="$BATS_TEST_DIRNAME/mocks:$PATH"
