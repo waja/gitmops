@@ -1,0 +1,37 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Security policy
+
+## Status and supported versions
+
+gitmops is pre-alpha and has no releases yet. Security fixes go to the
+`development` branch. Once releases exist, this section will name the supported
+ones.
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub: open the repository's
+**Security** tab and choose **Report a vulnerability**
+(<https://github.com/waja/gitmops/security/advisories/new>). Do not open a
+public issue or pull request for it.
+
+This is a small project maintained in spare time, so there is no guaranteed
+response time. Reports are acknowledged and handled on a best-effort basis.
+
+## Trust model
+
+gitmops is designed to run as root and apply whatever the stacks repository
+contains. A Compose file can mount host paths, publish ports and run privileged
+containers. Therefore:
+
+- Anyone who can push to the branch gitmops follows can run arbitrary
+  containers as root on every host that follows it. This is by design, not a
+  vulnerability in gitmops.
+- Protect that branch (pull requests required, restricted write access) and
+  keep secrets out of the repository.
+- gitmops does not verify commit signatures.
+
+## What counts as a vulnerability
+
+Examples: command injection or path traversal beyond what the Compose files
+already allow, secrets written to logs, mail or notifications, files created
+with unsafe permissions, or a way for a non-root user to influence a root run.

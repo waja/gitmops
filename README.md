@@ -5,6 +5,13 @@
 
 gitmops is a project for managing your stacks with a GitOps-oriented workflow.
 
+## Security
+
+gitmops is designed to run as root and apply what the stacks repository
+contains, so write access to that repository is equivalent to root on the
+hosts. See [SECURITY.md](SECURITY.md) for the trust model and how to report
+vulnerabilities.
+
 ## License
 
 This project is licensed under the [GNU General Public License v3.0 or later](LICENSE).
