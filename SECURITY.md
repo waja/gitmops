@@ -36,6 +36,9 @@ can mount host paths, publish ports and run privileged containers. Therefore:
   unauthenticated schemes such as `http://` or `git://`.
 - The config file is sourced as shell code. gitmops refuses it unless it is
   owned by root (or by the invoking user) and not writable by group or others.
+  The check runs on the opened file, so swapping the path between check and
+  use does not help. It assumes that the file's owner is trusted and that only
+  trusted users can write the file itself, as with `/etc/gitmops` owned by root.
   Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
 
