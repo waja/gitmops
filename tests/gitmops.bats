@@ -385,3 +385,26 @@ FAKE
   out=$(bash -c 'source <(sed -n "/^redact() {/,/^}/p" "$1"); printf "%s\n" "a https://u:p@h/x and ssh://git:t0k@h2/y" | redact' _ "$BATS_TEST_DIRNAME/../bin/gitmops")
   [ "$out" = "a https://***@h/x and ssh://***@h2/y" ]
 }
+
+@test "install.sh installs into DESTDIR, keeps an existing config and enables nothing" {
+  d="$T/dest"
+  DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 0 ]
+  [ -x "$d/usr/local/bin/gitmops" ]
+  [ -f "$d/etc/systemd/system/gitmops.service" ]
+  [ -f "$d/etc/systemd/system/gitmops.timer" ]
+  [ -f "$d/etc/gitmops/gitmops.conf.example" ]
+  [ "$(stat -c %a "$d/etc/gitmops")" = 750 ]
+  [ "$(stat -c %a "$d/etc/gitmops/secrets.example")" = 600 ]
+  [ ! -e "$d/etc/gitmops/gitmops.conf" ]
+  # no unit is enabled: no *.wants directories are created
+  [ -z "$(find "$d/etc/systemd/system" -name '*.wants')" ]
+  # the installed script works
+  run "$d/usr/local/bin/gitmops" --help
+  [ "$status" -eq 0 ]
+  # a second run keeps the admin's config
+  echo keep >"$d/etc/gitmops/gitmops.conf"
+  DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$d/etc/gitmops/gitmops.conf")" = keep ]
+}
