@@ -31,7 +31,9 @@ can mount host paths, publish ports and run privileged containers. Therefore:
 - Protect that branch (pull requests required, restricted write access) and
   keep secrets out of the repository.
 - gitmops does not itself verify commit signatures. It relies on the transport
-  (SSH or HTTPS) and on who is allowed to write to the branch.
+  you configure and on who is allowed to write to the branch. Use SSH or HTTPS
+  for `REPO_URL`: gitmops passes the URL to Git unchanged and does not reject
+  unauthenticated schemes such as `http://` or `git://`.
 
 ## What counts as a vulnerability
 
