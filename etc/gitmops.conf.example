@@ -1,0 +1,38 @@
+# gitmops configuration. Copy to /etc/gitmops/gitmops.conf and adjust.
+# The file is sourced by bash: plain KEY=value, no spaces around "=".
+
+# --- Git source (stacks repo) ---
+REPO_URL="git@example.org:infra/stacks.git"
+BRANCH="main"
+
+# --- Paths ---
+# Local clone of the stacks repo.
+REPO_DIR="/var/lib/gitmops/repo"
+# Deployed stacks live in ${STACK_ROOT}/<stack>/.
+STACK_ROOT="/srv/docker"
+# Per-stack state (state/*.json) and rollback backups (backups/<stack>/).
+STATE_DIR="/var/lib/gitmops"
+
+# --- Host ---
+# Selects hosts/<HOST_NAME>/ in the repo. Empty means "hostname -s".
+HOST_NAME=""
+
+# --- Deploy ---
+# Stacks deployed first, in this order. Missing ones are skipped.
+STACK_ORDER_FIRST="traefik watchtower"
+# Seconds to wait for containers to become healthy (docker compose up --wait-timeout).
+WAIT_TIMEOUT=120
+# Seconds a container without healthcheck must stay running without restarts.
+GRACE_SECONDS=15
+# Number of previous states kept per stack for manual rollback.
+BACKUP_KEEP=3
+
+# --- Notifications (both off by default) ---
+# Event names: ok, failed, rolled_back
+MAIL_ENABLED=0
+MAIL_TO="user@example.org"
+MAIL_EVENTS="ok failed rolled_back"
+
+# Token and user key are read from ${CONF_DIR}/secrets (mode 0600), see secrets.example.
+PUSHOVER_ENABLED=0
+PUSHOVER_EVENTS="failed rolled_back"
