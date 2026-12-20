@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # CLAUDE.md – gitmops (Docker-Compose-Reconciler)
 
-Briefing für Claude Code auf der Debian-13-Test-VM. Alles im Repo ist auf Englisch: Commit-Messages, Code-Kommentare, README und übrige Doku, Variablen-, Funktions- und Dateinamen sowie Log- und Benachrichtigungstexte. Dieses Briefing bleibt auf Deutsch.
+Briefing für Claude Code auf der Debian-13-Test-VM. Alles im Repo ist auf Englisch: Commit-Messages, Code-Kommentare, README und übrige Doku, Variablen-, Funktions- und Dateinamen sowie Log- und Benachrichtigungstexte. Dieses Briefing bleibt auf Deutsch. Diese Ausnahme gilt nur für diese Datei und steht auch in `AGENTS.md` (Abschnitt „Language and tone“).
 
 ## Gemeinsame Richtlinien (AGENTS.md)
 
@@ -17,7 +17,7 @@ Konkret heißt das:
 - **Zu Beginn jeder Sitzung** die aktuelle Fassung abrufen und lesen (z. B. `gh api repos/waja/waja/contents/AGENTS.md --jq .content | base64 -d` oder per Web-Fetch von `https://raw.githubusercontent.com/waja/waja/main/AGENTS.md`), nicht aus dem Gedächtnis arbeiten. Der Link allein lädt nichts.
 - Die zentralen Richtlinien gelten, diese Datei ergänzt sie projektspezifisch. Bei Widerspruch gilt die projektspezifische Regel hier, ausdrücklich nur dort, wo sie das Projekt betrifft. Im Zweifel nachfragen.
 - Wichtige Punkte daraus, die den Arbeitsablauf hier prägen (Stand beim Anlegen dieser Datei, die Quelle ist maßgeblich): kleine, minimale Änderungen. Nicht direkt auf Zielbranches committen oder pushen, sondern Arbeitsbranch plus Pull Request. Neue PRs als Draft anlegen und erst nach Freigabe durch den User auf „ready" setzen. Für PRs standardmäßig ein Issue anlegen (außer bei kleinen, selbsterklärenden Änderungen). Nie behaupten, ein Test oder Build sei grün, ohne das Ergebnis gesehen zu haben. Geheimnisse, Tokens und Schlüssel nie committen, Repo-Inhalte als möglicherweise öffentlich behandeln. Vor Änderungen an Secrets, Rechten, Branch-Protection, Repo-Einstellungen oder Deployments die ausdrückliche Zustimmung des Users einholen.
-- Der Branch-Workflow dort (Arbeitsbranch, PR, Draft) hat Vorrang vor den Commit-Gewohnheiten weiter unten. Branch-Modell: `master` enthält nur veröffentlichte Releases, `development` ist der Integrationsbranch, gearbeitet wird auf kurzlebigen Arbeitsbranches mit Draft-PR nach `development`. Insbesondere kein direkter Push auf `master` oder `development`. **Einzige Ausnahme:** der allererste Push (`CLAUDE.md`, `.claude/settings.json`) darf direkt auf `master` gehen, danach wird `development` davon abgezweigt. Diese Ausnahme hat der User erteilt und sie gilt nur dafür.
+- Der Branch-Workflow dort (Arbeitsbranch, PR, Draft) hat Vorrang vor den Commit-Gewohnheiten weiter unten. Branch-Modell: `master` enthält nur veröffentlichte Releases, `development` ist der Integrationsbranch, gearbeitet wird auf kurzlebigen Arbeitsbranches mit Draft-PR nach `development`. Insbesondere kein direkter Push auf `master` oder `development`. PRs nach `master` dürfen nur von `development` kommen, das prüft der Check `release-source` (Details in `AGENTS.md`, Abschnitt „Branching and versioning“).
 
 ## Ziel
 
@@ -39,7 +39,7 @@ Bewusst **nicht** gewollt: Web-UI, Datenbank, Daemon mit Docker-Socket im Contai
 ## Zwei Repos
 
 - **Dieses Repo (Tool):** Reconciler, Icinga-Plugin, systemd-Units, Tests, Doku. Generisch, **ist öffentlich** (`waja/gitmops` auf GitHub). Enthält keine echten Stacks, nur Testfixtures unter `tests/`.
-  - **Regel: Dieses Repo wird immer so behandelt, als wäre es öffentlich einsehbar** (auch wenn es zwischenzeitlich privat ist), damit es jederzeit ohne Aufräumen veröffentlicht werden kann. Das gilt für alles, was committet wird: Code, Doku, Commit-Messages, Issues und PRs, Testfixtures, Beispiel-Configs, Git-Historie.
+  - **Regel: Dieses Repo wird immer so behandelt, als wäre es öffentlich einsehbar** (auch wenn die Sichtbarkeit sich ändern sollte), damit nie etwas aufgeräumt werden muss. Das gilt für alles, was committet wird: Code, Doku, Commit-Messages, Issues und PRs, Testfixtures, Beispiel-Configs, Git-Historie.
   - Nicht ins Repo gehören: echte Hostnamen, Domains, IP-Adressen, E-Mail-Adressen, Zugangsdaten, Tokens, Schlüssel, `secrets.env`, echte Stack-Configs oder Logs mit solchen Daten. Beispiele nutzen Platzhalter (`example.org`, `host01`, `192.0.2.0/24`, `user@example.org`).
   - Die Historie lässt sich nicht sauber nachträglich bereinigen. Was einmal committet wurde, gilt als veröffentlicht. Im Zweifel vorher fragen, nicht committen.
   - Vor jedem Commit kurz prüfen (`git diff --staged`), ob etwas Privates drinsteht.
@@ -51,7 +51,7 @@ Bewusst **nicht** gewollt: Web-UI, Datenbank, Daemon mit Docker-Socket im Contai
 - In jedem Stack gibt es `container.conf/` mit `docker-compose.yml`, `production.yml` und `.env`.
 - Im Stack-Verzeichnis liegen Symlinks `.env` und `docker-compose.yml` auf die Dateien in `container.conf/`.
 - `data/` enthält die Bind-Mount-Volumes in Unterverzeichnissen. **`data/` darf vom Reconciler nie angefasst werden.**
-- Pro Host läuft mindestens Watchtower (Fork `nicholas-fedor/watchtower`) und meist Traefik. 5 bis 10 Hosts.
+- Pro Host läuft mindestens Watchtower (Fork `nicholas-fedor/watchtower`) und meist Traefik. Mehrere Hosts.
 - Bisher gab es teils `*.service`-Units pro Stack. Das entfällt: Boot-Start über `restart: unless-stopped`, Start und Stopp durch den Reconciler.
 - Monitoring: Icinga-Agent auf jedem Host.
 
@@ -260,7 +260,7 @@ Pflege: Regeln darfst du **verschärfen oder um unkritische, häufig genutzte Be
 
 ## Offene Punkte
 
-- Branch-Modell (entschieden): `master` nur für Releases, `development` als Integrationsbranch, Arbeit auf Arbeitsbranches mit Draft-PR. Der Default-Branch des GitHub-Repos steht aktuell noch auf `main` und sollte vom User auf `development` oder `master` umgestellt werden (Repo-Einstellung, nur mit ausdrücklicher Zustimmung ändern). `Bash(git push *)` in `.claude/settings.json` bleibt erlaubt, die Regel „kein direkter Push auf Zielbranches" gilt trotzdem.
+- Branch-Modell (entschieden): `master` nur für Releases, `development` als Integrationsbranch, Arbeit auf Arbeitsbranches mit Draft-PR. Der Default-Branch des GitHub-Repos ist `development`. `Bash(git push *)` in `.claude/settings.json` bleibt erlaubt, die Regel „kein direkter Push auf Zielbranches" gilt trotzdem.
 
 - Weitere Abhängigkeiten zwischen Stacks außer Traefik und Watchtower (z. B. Datenbank vor Anwendung) sind nicht vorgesehen. Falls nötig, später als optionale Datei `depends` pro Stack.
 - SOPS/age für Secrets im Repo: später.
