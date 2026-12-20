@@ -35,11 +35,15 @@ can mount host paths, publish ports and run privileged containers. Therefore:
   for `REPO_URL`: gitmops passes the URL to Git unchanged and does not reject
   unauthenticated schemes such as `http://` or `git://`.
 - The config file is sourced as shell code. gitmops refuses it unless it is
-  owned by root (or by the invoking user) and not writable by group or others.
+  owned by root (or by the user running it) and not writable by group or others.
   The check runs on the opened file, so swapping the path between check and
   use does not help. It assumes that the file's owner is trusted and that only
   trusted users can write the file itself, as with `/etc/gitmops` owned by root.
-  Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
+  The trusted owner is root or the *effective* user of the gitmops process. When
+  gitmops runs as root, including via `sudo` or the systemd unit, only files
+  owned by root are accepted, also with `-c`. The user who called `sudo` is not
+  trusted (`SUDO_USER` is ignored).
+- Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
 
 ## What counts as a vulnerability
