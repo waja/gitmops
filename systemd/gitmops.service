@@ -1,0 +1,10 @@
+[Unit]
+Description=gitmops: reconcile Docker Compose stacks with Git
+Documentation=https://github.com/waja/gitmops
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gitmops run
+SyslogIdentifier=gitmops
