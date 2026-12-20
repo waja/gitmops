@@ -31,11 +31,4 @@ jobs:
           shellcheck "${scripts[@]}"
 
       - name: bats
-        run: |
-          shopt -s nullglob
-          tests=(tests/*.bats)
-          if ((${#tests[@]} == 0)); then
-            echo "no bats tests yet"
-          else
-            bats tests/
-          fi
+        run: bats tests/
