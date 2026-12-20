@@ -1,0 +1,60 @@
+# AGENTS.md
+
+The global guidelines in
+[waja/waja/AGENTS.md](https://github.com/waja/waja/blob/main/AGENTS.md)
+apply to this repository. Before making changes, retrieve and read the
+current central `AGENTS.md`; the link alone does not load its instructions.
+
+This file only adds project-specific details.
+
+## Project
+
+gitmops is a small pull-based reconciler for Docker Compose stacks. A systemd
+timer runs it on each host. It compares a Git repository (the desired state)
+with the deployed stacks, redeploys changed stacks, checks that the containers
+are healthy afterwards, rolls back on failure and reports via journal, Icinga,
+mail and optionally Pushover.
+
+It is not a Docker orchestrator, a management platform or a replacement for
+Portainer or Komodo. There is deliberately no web UI, no database and no
+daemon: plain Bash plus systemd.
+
+Always write the name as `gitmops` (lowercase, ASCII).
+
+## Layout
+
+- `bin/` – `gitmops` (reconciler) and `check_gitmops` (Icinga plugin)
+- `etc/` – example configuration and secrets template
+- `systemd/` – `gitmops.service` and `gitmops.timer`
+- `install.sh` – copies files into place, never enables units
+- `tests/` – bats unit tests with a fake `docker`, `integration.sh`, fixtures
+- `docs/` – documentation and `open-questions.md`
+
+## Validation
+
+- `shellcheck` must report no findings for all shell scripts.
+- `bats tests/` runs the unit tests against a fake `docker` in `PATH`.
+- `tests/integration.sh` runs against real Docker. It only touches resources
+  prefixed `mopstest-` and uses temporary directories under `/tmp/mopstest/`.
+- `--help` and `dry-run` must never change anything.
+
+## Branching and versioning
+
+- `master` contains only published releases, `development` is the default
+  integration branch. Work happens on short-lived branches with a Draft pull
+  request against `development`.
+- Versioning follows Semantic Versioning 2.0.0 (`MAJOR.MINOR.PATCH`).
+
+## Security
+
+- Treat this repository as public at all times. Do not commit real hostnames,
+  domains, IP addresses, email addresses, credentials, tokens, keys or real
+  stack configuration. Use placeholders such as `example.org`, `host01`,
+  `192.0.2.0/24` and `user@example.org`.
+- The reconciler must never touch a stack's `data/` directory or `secrets.env`.
+- Never print secrets to the journal, mail or console.
+
+## Language and tone
+
+Everything in the repository is English. Messages and logs are factual and
+precise. Humour is limited to the README, the tagline and `--help`.
