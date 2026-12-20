@@ -16,8 +16,12 @@ USAGE
 
 case "${1:-}" in
   "") ;;
-  -h | --help) usage; exit 0 ;;
-  *) usage >&2; exit 2 ;;
+  -h | --help)
+    usage; exit 0
+    ;;
+  *)
+    usage >&2; exit 2
+    ;;
 esac
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

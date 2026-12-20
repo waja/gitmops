@@ -139,9 +139,17 @@ load test_helper
   add_stack app
   commit_push init
   mkdir -p "$STATE_DIR"
-  (flock 9; sleep 5) 9>"$STATE_DIR/gitmops.lock" &
+  (
+    flock 9
+    touch "$T/lock-held"
+    exec sleep 5
+  ) 9>"$STATE_DIR/gitmops.lock" &
   holder=$!
-  sleep 0.3
+  for _ in $(seq 100); do
+    [ -e "$T/lock-held" ] && break
+    sleep 0.05
+  done
+  [ -e "$T/lock-held" ]
   run gm run
   kill "$holder"
   [ "$status" -eq 0 ]
