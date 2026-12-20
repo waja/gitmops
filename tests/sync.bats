@@ -1,0 +1,172 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copying a stack's container.conf to the host. No Docker involved.
+
+load test_helper
+
+# prepare [CONTENT]: stack "app" with compose file and .env in the repo, clone fetched
+prepare() {
+  add_stack app "${1:-v1}"
+  printf 'KEY=value\n' >"$WORK/hosts/host01/app/container.conf/.env"
+  commit_push "app ${1:-v1}"
+  gmfn sync_repo
+}
+
+@test "container.conf is copied and the two links are created" {
+  prepare
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = KEY=value ]
+  [ "$(readlink "$STACK_ROOT/app/.env")" = container.conf/.env ]
+  [ "$(readlink "$STACK_ROOT/app/docker-compose.yml")" = container.conf/docker-compose.yml ]
+  [ "$(cat "$STACK_ROOT/app/docker-compose.yml")" = v1 ]
+  grep -q 'stack=app files synced' "$LOGGER_LOG"
+}
+
+@test "data, secrets.env and other files in the stack directory are untouched" {
+  prepare
+  mkdir -p "$STACK_ROOT/app/data/db"
+  echo precious >"$STACK_ROOT/app/data/db/file"
+  echo SECRET=1 >"$STACK_ROOT/app/secrets.env"
+  echo mine >"$STACK_ROOT/app/notes.txt"
+  mkdir -p "$STACK_ROOT/other/container.conf"
+  echo keep >"$STACK_ROOT/other/container.conf/x"
+  chmod 640 "$STACK_ROOT/app/secrets.env"
+  before=$(cd "$STACK_ROOT" && find app/data app/secrets.env app/notes.txt other -printf '%p %s %m %T@\n' | sort)
+  gmfn sync_stack_files app
+  after=$(cd "$STACK_ROOT" && find app/data app/secrets.env app/notes.txt other -printf '%p %s %m %T@\n' | sort)
+  [ "$before" = "$after" ]
+}
+
+@test "a second sync with new content replaces files and removes stale ones" {
+  prepare
+  gmfn sync_stack_files app
+  echo stale >"$STACK_ROOT/app/container.conf/stale.yml"
+  add_stack app v2
+  commit_push v2
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+  [ ! -e "$STACK_ROOT/app/container.conf/stale.yml" ]
+}
+
+@test "the files are backed up before they are replaced" {
+  prepare
+  run gmfn sync_stack_files app
+  [ ! -d "$STATE_DIR/backups/app" ]
+  gmfn state_write app ok treeone commitone
+  echo stale >"$STACK_ROOT/app/container.conf/stale.yml"
+  add_stack app v2
+  commit_push v2
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ "$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]
+  b=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1)
+  [ "$(cat "$b/container.conf/docker-compose.yml")" = v1 ]
+  [ "$(cat "$b/container.conf/stale.yml")" = stale ]
+  [ "$(cat "$b/tree")" = treeone ]
+  [ "$(stat -c %a "$b")" = 700 ]
+}
+
+@test "only the newest BACKUP_KEEP backups are kept" {
+  echo 'BACKUP_KEEP=2' >>"$T/gitmops.conf"
+  prepare
+  gmfn sync_stack_files app
+  for v in v2 v3 v4 v5; do
+    add_stack app $v
+    commit_push $v
+    gmfn sync_repo
+    gmfn sync_stack_files app
+  done
+  [ "$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2 ]
+  newest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | tail -n1)
+  [ "$(cat "$newest/container.conf/docker-compose.yml")" = v4 ]
+}
+
+@test "BACKUP_KEEP must be a positive integer" {
+  echo 'BACKUP_KEEP=0' >>"$T/gitmops.conf"
+  run gm status
+  [ "$status" -ne 0 ]
+  [[ $output == *"BACKUP_KEEP"* ]]
+}
+
+@test "the files come from the committed tree, not the working copy" {
+  prepare
+  echo tampered >"$STATE_DIR/repo/hosts/host01/app/container.conf/docker-compose.yml"
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+}
+
+@test "a symlink pointing outside the stack is not copied" {
+  prepare
+  ln -s /etc/passwd "$WORK/hosts/host01/app/container.conf/evil"
+  commit_push evil
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ ! -e "$STACK_ROOT/app/container.conf/evil" ]
+  [ ! -L "$STACK_ROOT/app/container.conf/evil" ]
+}
+
+@test "a symlinked stack directory or container.conf is refused" {
+  prepare
+  mkdir -p "$T/elsewhere"
+  ln -s "$T/elsewhere" "$STACK_ROOT/app"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"symlink"* ]]
+  [ -z "$(ls -A "$T/elsewhere")" ]
+  rm "$STACK_ROOT/app"
+  mkdir -p "$STACK_ROOT/app"
+  ln -s "$T/elsewhere" "$STACK_ROOT/app/container.conf"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [ -z "$(ls -A "$T/elsewhere")" ]
+}
+
+@test "a wrong link is replaced, a real file is never overwritten" {
+  prepare
+  mkdir -p "$STACK_ROOT/app"
+  ln -s somewhere-else "$STACK_ROOT/app/.env"
+  gmfn sync_stack_files app
+  [ "$(readlink "$STACK_ROOT/app/.env")" = container.conf/.env ]
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  echo local >"$STACK_ROOT/app/docker-compose.yml"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"not a symlink"* ]]
+  [ "$(cat "$STACK_ROOT/app/docker-compose.yml")" = local ]
+}
+
+@test "a stack without container.conf in the repo is refused and nothing is written" {
+  mkdir -p "$WORK/hosts/host01/app"
+  echo x >"$WORK/hosts/host01/app/README"
+  commit_push nocc
+  gmfn sync_repo
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"no container.conf"* ]]
+  [ ! -e "$STACK_ROOT/app" ]
+  [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+}
+
+@test "sourcing bin/gitmops does not run it" {
+  run bash -c 'source "$1"' _ "$BATS_TEST_DIRNAME/../bin/gitmops"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "an invalid stack name or a relative STACK_ROOT is refused before anything is written" {
+  prepare
+  run gmfn sync_stack_files "../x"
+  [ "$status" -ne 0 ]
+  [[ $output == *"invalid stack name"* ]]
+  run gmfn sync_stack_files "-bad"
+  [ "$status" -ne 0 ]
+  sed -i 's#^STACK_ROOT=.*#STACK_ROOT="relative/dir"#' "$T/gitmops.conf"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"absolute"* ]]
+  [ ! -e relative ]
+  [ -z "$(ls -A "$STACK_ROOT")" ]
+}

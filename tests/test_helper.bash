@@ -57,3 +57,9 @@ host_has() {
 snapshot() {
   find "$T" -path "$LOGGER_LOG" -prune -o -printf '%p %s %T@\n' | sort
 }
+
+# gmfn FUNCTION [ARGS]: call one function of bin/gitmops with the test config loaded.
+gmfn() {
+  bash -c 'source "$1"; CONFIG_FILE=$2; shift 2; load_config; "$@"' _ \
+    "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf" "$@"
+}
