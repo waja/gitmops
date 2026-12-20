@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Release source
+
+# Pull requests into master may only come from development (same repository).
+# Only runs for PRs targeting master, so PRs into development are unaffected.
+# pull_request_target runs the workflow file from the default branch, so a PR
+# cannot change this check. Keep it that way: never check out or run PR code
+# here and keep permissions empty.
+on:
+  pull_request_target:
+    branches: [master]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  release-source:
+    name: release-source
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require development as the source branch
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "$HEAD_REF" = development ] && [ "$HEAD_REPO" = "$BASE_REPO" ]; then
+            echo "OK: $HEAD_REPO:$HEAD_REF -> master"
+          else
+            echo "::error::Pull requests into master must come from the development branch of $BASE_REPO, not from $HEAD_REPO:$HEAD_REF"
+            exit 1
+          fi
