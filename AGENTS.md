@@ -44,6 +44,9 @@ Always write the name as `gitmops` (lowercase, ASCII).
 - `master` contains only published releases, `development` is the default
   integration branch. Work happens on short-lived branches with a Draft pull
   request against `development`.
+- Pull requests into `master` must come from `development` of this repository.
+  The `release-source` check enforces that; it is meant to stop mistakes, not a
+  maintainer who edits the workflow in the same pull request.
 - Versioning follows Semantic Versioning 2.0.0 (`MAJOR.MINOR.PATCH`).
 
 ## Security
