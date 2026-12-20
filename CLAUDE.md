@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # CLAUDE.md – gitmops (Docker-Compose-Reconciler)
 
 Briefing für Claude Code auf der Debian-13-Test-VM. Alles im Repo ist auf Englisch: Commit-Messages, Code-Kommentare, README und übrige Doku, Variablen-, Funktions- und Dateinamen sowie Log- und Benachrichtigungstexte. Dieses Briefing bleibt auf Deutsch.

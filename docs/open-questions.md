@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Open questions
 
 - Versioning scheme (SemVer `MAJOR.MINOR.PATCH` vs. `MAJOR.PATCH`) is not decided yet.

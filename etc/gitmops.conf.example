@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # gitmops configuration. Copy to /etc/gitmops/gitmops.conf and adjust.
 # The file is sourced by bash: plain KEY=value, no spaces around "=".
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Fake logger: appends the message (everything after "--") to $LOGGER_LOG.
 while [[ $# -gt 0 && $1 != -- ]]; do shift; done
 shift
