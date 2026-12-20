@@ -125,3 +125,22 @@ compose() {
   run compose app up -d
   [ "$status" -eq 99 ]
 }
+
+@test "exit codes with leading zeros are decimal, not octal" {
+  docker_script app up 08
+  run compose app up -d
+  [ "$status" -eq 8 ]
+  [[ $output != *"value too great"* ]]
+  docker_script app up 010
+  run compose app up -d
+  [ "$status" -eq 10 ]
+  docker_script app up 000
+  run compose app up -d
+  [ "$status" -eq 0 ]
+  docker_script app up 0256
+  run compose app up -d
+  [ "$status" -eq 99 ]
+  docker_script app up 99999999999999999999
+  run compose app up -d
+  [ "$status" -eq 99 ]
+}
