@@ -2,7 +2,7 @@
 # Shared setup for the bats tests. Everything lives under /tmp/mopstest.
 
 # /tmp is shared, so do not trust a pre-existing /tmp/mopstest blindly: it must be a
-# real directory (not a symlink), owned by us or root, and not writable by others.
+# real directory (not a symlink), owned by the user running the tests, and not writable by others.
 # Usage: mopstest_root DIR
 mopstest_root() {
   local root=$1 st owner mode
@@ -15,7 +15,7 @@ mopstest_root() {
   fi
   st=$(stat -c '%u %a' "$root")
   read -r owner mode <<<"$st"
-  if ((owner != EUID && owner != 0)); then
+  if ((owner != EUID)); then
     echo "$root is owned by uid $owner, expected $EUID" >&2
     return 1
   fi

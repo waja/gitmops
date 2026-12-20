@@ -47,3 +47,10 @@ load test_helper
   [ "$status" -ne 0 ]
   [[ $output == *"owned by uid"* ]]
 }
+
+@test "a root-owned directory is refused for a normal user" {
+  [ "$(id -u)" -ne 0 ] || skip "only meaningful for a normal user"
+  run mopstest_root /usr
+  [ "$status" -ne 0 ]
+  [[ $output == *"owned by uid 0"* ]]
+}
