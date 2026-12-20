@@ -3,8 +3,8 @@
 # Fake docker for the bats tests. Never talks to a Docker daemon.
 #
 # Every call is appended to $DOCKER_LOG as "<stack> <arguments>". The stack comes
-# from the first -f path (<root>/<stack>/container.conf/<file>), otherwise from
-# the name of the current directory.
+# from the first -f path (<root>/<stack>/container.conf/<file>, relative paths
+# count from the current directory), otherwise from the current directory name.
 #
 # Exit codes are scripted with files in $DOCKER_MOCK_DIR:
 #   <stack>.<subcommand>   one exit code per line, e.g. "1" to make that call fail
@@ -25,10 +25,15 @@ if [[ ${1:-} == compose ]]; then
       -f)
         if [[ $# -lt 2 ]]; then
           echo "docker mock: -f needs a file" >&2
+          echo "${stack:--} $all_args" >>"$DOCKER_LOG"
           exit 99
         fi
         if [[ -z $stack ]]; then
-          dir=${2%/*}
+          # Relative paths count from the current directory, as for the real docker.
+          file=$2
+          [[ $file == /* ]] || file=$PWD/$file
+          file=$(realpath -m -s -- "$file")
+          dir=${file%/*}
           [[ ${dir##*/} == container.conf ]] && dir=${dir%/*}
           stack=${dir##*/}
         fi

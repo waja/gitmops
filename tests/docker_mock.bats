@@ -88,3 +88,27 @@ compose() {
   run docker compose -f
   [ "$status" -eq 99 ]
 }
+
+@test "relative -f paths give the same stack as absolute ones" {
+  mkdir -p "$T/srv/app/container.conf"
+  docker_script app up 7
+  cd "$T/srv/app"
+  run docker compose -f container.conf/docker-compose.yml -f container.conf/production.yml up -d
+  [ "$status" -eq 7 ]
+  run docker compose -f ./container.conf/docker-compose.yml up -d
+  [ "$status" -eq 7 ]
+  run docker compose -f ../app/container.conf/docker-compose.yml up -d
+  [ "$status" -eq 7 ]
+  cd "$T/srv/app/container.conf"
+  run docker compose -f docker-compose.yml up -d
+  [ "$status" -eq 7 ]
+  cd "$BATS_TEST_DIRNAME"
+  ! grep -q '^container.conf ' "$DOCKER_LOG"
+  ! grep -q '^\. ' "$DOCKER_LOG"
+}
+
+@test "a malformed -f call is logged too" {
+  run docker compose -f
+  [ "$status" -eq 99 ]
+  grep -q 'compose -f' "$DOCKER_LOG"
+}
