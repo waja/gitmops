@@ -138,7 +138,10 @@ load test_helper
   add_stack app
   commit_push init
   mkdir -p "$STATE_DIR"
-  (flock 9; sleep 5) 9>"$STATE_DIR/gitmops.lock" &
+  (
+    flock 9
+    sleep 5
+  ) 9>"$STATE_DIR/gitmops.lock" &
   holder=$!
   sleep 0.3
   run gm run

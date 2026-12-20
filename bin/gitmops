@@ -300,7 +300,9 @@ main() {
         exit 0
         ;;
       -c | --config)
-        [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+        [[ $# -ge 2 ]] || {
+          usage >&2; exit 2
+        }
         CONFIG_FILE=$2
         CONFIG_EXPLICIT=1
         shift 2
