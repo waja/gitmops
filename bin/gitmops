@@ -157,22 +157,34 @@ repo_status_write() {
 
 # ---- git -------------------------------------------------------------------
 
+# Hide credentials in URLs (scheme://user:secret@host) before anything is
+# logged or printed.
+redact() {
+  sed -E 's#(://)[^/@[:space:]]*@#\1***@#g'
+}
+
+# Git's error output as one short, redacted line for the journal.
+one_line() {
+  redact <<<"$1" | tr '\n' ' ' | cut -c1-300
+}
+
 # Clone or fast-forward the local repo. Never merges, never touches stacks.
 sync_repo() {
+  local err
   mkdir -p "$STATE_DIR"
   if ! have_repo; then
     [[ -n $REPO_URL ]] || die "REPO_URL is not set"
-    if ! git clone --quiet --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>/dev/null 9>&-; then
+    if ! err=$(git clone --quiet --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>&1 9>&-); then
       repo_status_write fetch_failed
-      log "error: clone failed, status=fetch_failed"
-      echo "gitmops: clone of $REPO_URL failed" >&2
+      log "error: clone failed, status=fetch_failed: $(one_line "$err")"
+      echo "gitmops: clone of $(redact <<<"$REPO_URL") failed: $(one_line "$err")" >&2
       return 1
     fi
-  elif ! g fetch --quiet origin "$BRANCH" 2>/dev/null ||
-    ! g merge --ff-only --quiet FETCH_HEAD 2>/dev/null; then
+  elif ! err=$(g fetch --quiet origin "$BRANCH" 2>&1 &&
+    g merge --ff-only --quiet FETCH_HEAD 2>&1); then
     repo_status_write fetch_failed
-    log "error: fetch or fast-forward failed, status=fetch_failed"
-    echo "gitmops: fetch or fast-forward failed" >&2
+    log "error: fetch or fast-forward failed, status=fetch_failed: $(one_line "$err")"
+    echo "gitmops: fetch or fast-forward failed: $(one_line "$err")" >&2
     return 1
   fi
   repo_status_write ok

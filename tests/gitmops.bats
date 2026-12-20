@@ -360,6 +360,32 @@ FAKE
   [[ $output == *"missing required tool(s): stat"* ]]
 }
 
+@test "a failed fetch logs git's reason" {
+  add_stack app
+  commit_push init
+  gm adopt
+  rm -rf "$ORIGIN"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"fetch or fast-forward failed:"*"fatal"* ]]
+  grep -q "status=fetch_failed: .*fatal" "$LOGGER_LOG"
+}
+
+@test "a failed clone logs git's reason and hides credentials in the URL" {
+  sed -i 's#^REPO_URL=.*#REPO_URL="http://user:s3cretpw@127.0.0.1:1/stacks.git"#' "$T/gitmops.conf"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"clone of http://***@127.0.0.1:1/stacks.git failed:"* ]]
+  grep -q "status=fetch_failed: " "$LOGGER_LOG"
+  [[ $output != *s3cretpw* ]]
+  ! grep -q s3cretpw "$LOGGER_LOG"
+}
+
+@test "redaction hides credentials in every URL of a message" {
+  out=$(bash -c 'source <(sed -n "/^redact() {/,/^}/p" "$1"); printf "%s\n" "a https://u:p@h/x and ssh://git:t0k@h2/y" | redact' _ "$BATS_TEST_DIRNAME/../bin/gitmops")
+  [ "$out" = "a https://***@h/x and ssh://***@h2/y" ]
+}
+
 @test "install.sh installs into DESTDIR, keeps an existing config and enables nothing" {
   d="$T/dest"
   DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
