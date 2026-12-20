@@ -170,3 +170,75 @@ prepare() {
   [ ! -e relative ]
   [ -z "$(ls -A "$STACK_ROOT")" ]
 }
+
+# A fake rsync that fails the sync call after writing part of the new files.
+break_rsync() {
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/rsync" <<FAKE
+#!/bin/bash
+if [[ \$* == *--safe-links* ]]; then
+  cp "\${@: -2:1}docker-compose.yml" "\${@: -1}docker-compose.yml"
+  echo junk >"\${@: -1}partial"
+  exit 23
+fi
+exec $(command -v rsync) "\$@"
+FAKE
+  chmod +x "$T/fakebin/rsync"
+  export PATH="$T/fakebin:$PATH"
+}
+
+@test "a failed rsync puts the previous files back" {
+  prepare v1
+  gmfn sync_stack_files app
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  break_rsync
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"previous files restored"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = KEY=value ]
+  [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
+  [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+}
+
+@test "a failed first sync leaves an empty container.conf, not half the files" {
+  prepare
+  break_rsync
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [ -z "$(ls -A "$STACK_ROOT/app/container.conf")" ]
+}
+
+@test "a symlinked backups directory is refused and nothing is written through it" {
+  prepare
+  gmfn sync_stack_files app
+  mkdir -p "$T/elsewhere"
+  mkdir -p "$STATE_DIR"
+  ln -s "$T/elsewhere" "$STATE_DIR/backups"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"symlink"* ]]
+  [ -z "$(ls -A "$T/elsewhere")" ]
+  [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+}
+
+@test "a link whose file left the repo is removed, foreign links stay" {
+  prepare
+  gmfn sync_stack_files app
+  git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
+  commit_push "drop env"
+  gmfn sync_repo
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [[ $output == *"dangling link"* ]]
+  [ ! -e "$STACK_ROOT/app/container.conf/.env" ]
+  [ ! -L "$STACK_ROOT/app/.env" ]
+  [ -L "$STACK_ROOT/app/docker-compose.yml" ]
+  # a link we did not create is left alone
+  ln -s somewhere-else "$STACK_ROOT/app/.env"
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$STACK_ROOT/app/.env")" = somewhere-else ]
+}

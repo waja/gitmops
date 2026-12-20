@@ -242,7 +242,14 @@ prune_backups() {
 # replaced; a real file or directory is never overwritten.
 ensure_link() {
   local stack_dir=$1 name=$2 target=container.conf/$2
-  [[ -e $stack_dir/container.conf/$name ]] || return 0
+  if [[ ! -e $stack_dir/container.conf/$name ]]; then
+    # The file left the repo: drop our own now dangling link, leave anything else.
+    if [[ -L $stack_dir/$name && $(readlink "$stack_dir/$name") == "$target" ]]; then
+      rm -f -- "${stack_dir:?}/$name"
+      echo "gitmops: removed dangling link $stack_dir/$name" >&2
+    fi
+    return 0
+  fi
   if [[ -L $stack_dir/$name ]]; then
     [[ $(readlink "$stack_dir/$name") == "$target" ]] && return 0
     rm -f -- "${stack_dir:?}/$name"
@@ -255,9 +262,10 @@ ensure_link() {
 
 # Copy the repo's container.conf of a stack into STACK_ROOT/<stack>/container.conf.
 # Only that directory is written: data/, secrets.env and everything else in the
-# stack directory stay untouched. The previous files are saved first.
+# stack directory stay untouched. The previous files are saved first and put
+# back if the copy fails half way.
 sync_stack_files() {
-  local stack=$1 stack_dir tree tmp backup_root backup rc=0
+  local stack=$1 stack_dir tree tmp backup_root backup="" rc=0
   # rsync --delete runs below: never trust the caller with the name or the root.
   [[ $stack =~ $STACK_NAME_RE ]] || die "refusing to sync invalid stack name ${stack@Q}"
   [[ -n $STACK_ROOT && $STACK_ROOT == /* ]] || die "STACK_ROOT must be an absolute path"
@@ -279,6 +287,11 @@ sync_stack_files() {
   mkdir -p "$stack_dir/container.conf"
   if [[ -n $(ls -A "$stack_dir/container.conf") ]]; then
     backup_root=$STATE_DIR/backups/$stack
+    if [[ -L $STATE_DIR || -L $STATE_DIR/backups || -L $backup_root ]]; then
+      rm -rf -- "${tmp:?}"
+      echo "gitmops: $STATE_DIR, its backups or $backup_root is a symlink, refusing to back up" >&2
+      return 1
+    fi
     (umask 077 && mkdir -p "$backup_root")
     backup=$backup_root/$(date -u +%Y%m%dT%H%M%S.%N)
     (umask 077 && mkdir "$backup")
@@ -290,6 +303,18 @@ sync_stack_files() {
   # mtime alone could make rsync skip a changed file.
   rsync -a --checksum --no-owner --no-group --delete --safe-links \
     "$tmp/container.conf/" "$stack_dir/container.conf/" || rc=1
+  if ((rc != 0)); then
+    # Do not leave a mix of old and new files: restore the saved state (or an
+    # empty directory if there was none).
+    if [[ -z $backup ]]; then
+      mkdir -p "$tmp/empty"
+      rsync -a --delete "$tmp/empty/" "$stack_dir/container.conf/" || true
+    else
+      rsync -a --checksum --no-owner --no-group --delete "$backup/container.conf/" "$stack_dir/container.conf/" ||
+        echo "gitmops: restoring $stack_dir/container.conf from $backup failed" >&2
+    fi
+    echo "gitmops: copying files of stack $stack failed, previous files restored" >&2
+  fi
   rm -rf -- "${tmp:?}"
   ((rc == 0)) || return 1
   ensure_link "$stack_dir" .env
