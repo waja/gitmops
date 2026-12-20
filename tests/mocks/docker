@@ -22,7 +22,11 @@ if [[ ${1:-} == compose ]]; then
   shift
   while [[ $# -gt 0 ]]; do
     case $1 in
-      -f | --file)
+      -f)
+        if [[ $# -lt 2 ]]; then
+          echo "docker mock: -f needs a file" >&2
+          exit 99
+        fi
         if [[ -z $stack ]]; then
           dir=${2%/*}
           [[ ${dir##*/} == container.conf ]] && dir=${dir%/*}
@@ -30,8 +34,12 @@ if [[ ${1:-} == compose ]]; then
         fi
         shift 2
         ;;
-      -p | --project-name | --project-directory) shift 2 ;;
-      -*) shift ;;
+      -*)
+        # Only -f is used before the subcommand. Guessing at others could hide a wrong call.
+        echo "docker mock: unsupported option $1" >&2
+        echo "${stack:--} $all_args" >>"$DOCKER_LOG"
+        exit 99
+        ;;
       *)
         sub=$1
         break
