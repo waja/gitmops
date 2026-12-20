@@ -23,7 +23,7 @@ Konkret heißt das:
 
 Ein kleiner, pull-basierter GitOps-Reconciler für Docker-Compose-Stacks. Er läuft pro Host als systemd-Timer, schaut in ein Git-Repo, deployt geänderte Stacks sauber (runter, hoch), prüft, ob alle Container danach gesund laufen, und berichtet per Journal, Icinga, Mail und optional Pushover.
 
-**Name und Konventionen:** Das Projekt heißt `gitmops` (Wortspiel auf GitOps: Git als Quelle der Wahrheit, dazu "Mops"/mop als Putzgerät, das unerwünschte Abweichungen (Drift) wegwischt, und als Hund). Befehl `gitmops` mit `run`, `status`, `adopt`, `dry-run`, `rollback`, `unhold`. Icinga-Plugin `check_gitmops`. Config `/etc/gitmops/gitmops.conf`, Zustand `/var/lib/gitmops/`, Units `gitmops.service` und `gitmops.timer`, Journal-Tag `gitmops`, Docker-Testressourcen mit Prefix `mopstest-`. Der Ton in README und Meldungen darf locker sein (Englisch, mit Augenzwinkern), die Technik ist es nicht.
+**Name und Konventionen:** Das Projekt heißt `gitmops` (Wortspiel auf GitOps: Git als Quelle der Wahrheit, dazu "Mops"/mop als Putzgerät, das unerwünschte Abweichungen (Drift) wegwischt, und als Hund). Befehl `gitmops` mit `run`, `status`, `adopt`, `dry-run`, `rollback`, `unhold`, `ack`. Icinga-Plugin `check_gitmops`. Config `/etc/gitmops/gitmops.conf`, Zustand `/var/lib/gitmops/`, Units `gitmops.service` und `gitmops.timer`, Journal-Tag `gitmops`, Docker-Testressourcen mit Prefix `mopstest-`. Der Ton in README und Meldungen darf locker sein (Englisch, mit Augenzwinkern), die Technik ist es nicht.
 
 ## Identität und Tonfall
 
@@ -81,14 +81,17 @@ Ablauf pro Lauf:
 4. Reihenfolge: Stacks laufen sequentiell. Zuerst die Prioritätsstacks aus `STACK_ORDER_FIRST` (Default: `traefik watchtower`, in dieser Reihenfolge), danach alle übrigen alphabetisch. Das gilt für Neuinstallation und Updates gleichermaßen. Grund: Traefik legt das externe Netzwerk an, das die anderen Stacks nutzen. Endet ein Prioritätsstack nach Rollback weiterhin mit `failed`, werden die übrigen Stacks in diesem Lauf nicht angefasst und mit Status `skipped` markiert (CRIT bleibt am Prioritätsstack). Fehlt ein Prioritätsstack im Host-Verzeichnis, wird er übersprungen, das ist kein Fehler.
 5. Deploy eines geänderten Stacks:
    - Dateien nach `/srv/docker/<stack>/container.conf/` synchronisieren (`rsync` nur dieses Verzeichnis, `data/` und `secrets.env` bleiben unberührt) und die Symlinks `.env` und `docker-compose.yml` sicherstellen.
+   - Alle `docker compose`-Aufrufe verwenden beide Dateien: `docker compose -f container.conf/docker-compose.yml -f container.conf/production.yml`.
    - `docker compose config -q` als Validierung. Bei Fehler: kein Neustart, Status `invalid`.
    - `docker compose pull`. Bei Fehler: kein Neustart, Status `pull_failed`.
    - `docker compose down` (ohne `-v`), danach `docker compose up -d --wait --wait-timeout <N>`.
    - Health-Gate: `--wait` reicht nicht für Container ohne Healthcheck. Für diese zusätzlich prüfen, dass der Container nach einer konfigurierbaren Karenzzeit noch `running` ist und `RestartCount` nicht gestiegen ist.
    - Bei Fehlschlag: Rollback auf die vorherigen Dateien (Backup vor dem Sync), `down`, `up`, erneute Prüfung. Status `rolled_back`, bei erneutem Fehler `failed`.
+   - **Kein Dauerlauf bei Fehlern:** Nach `rolled_back` oder `failed` bleibt der Stack auf dem letzten laufenden Stand. gitmops merkt sich den fehlgeschlagenen Tree-Hash und versucht ihn erst wieder, wenn sich der Tree dieses Stacks im Git ändert. Bei `invalid` und `pull_failed` wurde auf dem Host nichts neu gestartet, dort wird bei jedem Lauf neu versucht.
+   - **Quittieren in gitmops:** `gitmops ack <stack>` bestätigt einen Stack in `rolled_back` oder `failed`. Er meldet danach OK (nicht über Icinga quittieren, sonst gehen weitere Probleme unter). Die Quittierung entfällt, sobald sich der Tree ändert oder ein neuer Fehler auftritt, dann wird wieder gemeldet.
 6. Neue Stacks im Repo werden angelegt und gestartet. **Entfernte Stacks werden nicht automatisch gelöscht oder gestoppt.** Sie erscheinen als Status `orphan` (WARN). Aufräumen macht der Mensch.
 7. Erststart auf einem bereits laufenden Host: Befehl `gitmops adopt` schreibt den aktuellen Zustand als deployt, ohne etwas neu zu starten.
-8. Befehle: `run` (Default), `status`, `adopt`, `dry-run` (zeigt, was passieren würde), `rollback <stack> [--to <commit>]` und `unhold <stack>`.
+8. Befehle: `run` (Default), `status`, `adopt`, `dry-run` (zeigt, was passieren würde), `rollback <stack> [--to <commit>]`, `unhold <stack>` und `ack <stack>`.
 9. **Manueller Rollback** (`gitmops rollback <stack>`), zusätzlich zum automatischen Rollback bei fehlgeschlagenem Health-Gate:
    - Ohne `--to` geht es zurück auf den zuletzt erfolgreich deployten Stand vor dem aktuellen. Dieser Stand liegt als lokales Backup unter `/var/lib/gitmops/backups/<stack>/` (die letzten 3 Stände, konfigurierbar), unabhängig vom Git-Remote. Mit `--to <commit>` wird das Stack-Verzeichnis aus diesem Commit des lokalen Klons genommen. Existiert der Commit nicht (mehr), bricht der Befehl ab, ohne etwas anzufassen.
    - Ablauf wie beim normalen Deploy: validieren, Dateien synchronisieren (`data/` und `secrets.env` unberührt), `down`, `up -d --wait`, Health-Gate. Schlägt das Health-Gate fehl, wird auf den Stand vor dem Rollback zurückgegangen und der Befehl endet mit Fehlercode.
@@ -102,7 +105,7 @@ Technische Vorgaben: `set -euo pipefail`, ShellCheck ohne Befunde, Logging über
 
 Nagios-Plugin-Konvention (Exit 0 OK, 1 WARN, 2 CRIT, 3 UNKNOWN, eine Zeile Ausgabe plus Perfdata). Liest `/var/lib/gitmops/state/*.json`.
 
-- CRIT: ein Stack mit `failed`, `invalid`, `pull_failed`, `rolled_back` oder letzter erfolgreicher Lauf älter als konfigurierbarer Schwellwert.
+- CRIT: ein Stack mit `failed`, `invalid`, `pull_failed`, `rolled_back` oder letzter erfolgreicher Lauf älter als konfigurierbarer Schwellwert. Ausnahme: ein mit `gitmops ack` quittierter Stack (`failed` oder `rolled_back`) meldet OK, bis sich sein Tree ändert oder ein neuer Fehler auftritt.
 - CRIT zusätzlich bei `skipped` (Folge eines fehlgeschlagenen Prioritätsstacks).
 - WARN: `held` (Stack nach manuellem Rollback eingefroren), `orphan`, `fetch_failed`, oder Repo hat neuen Commit, der noch nicht übernommen wurde (länger als N Minuten).
 - UNKNOWN: Statusverzeichnis fehlt.
@@ -132,7 +135,7 @@ Beide sind per Default aus, bis sie in der Config aktiviert sind. Ein Fehler bei
 
 ## Tests
 
-1. **Unit-Tests mit Docker-Mock** (`bats`, ein Fake-`docker` im PATH): kein Änderung bedeutet No-op, eine Änderung betrifft nur diesen Stack, ungültige Compose-Datei verursacht keinen Neustart, automatischer Rollback-Pfad, manueller Rollback (Standard, `--to`, unbekannter Commit, Health-Gate-Fehler beim Rollback), Hold und automatisches Aufheben bei neuem Commit, `unhold`, Lock, `data/` und `secrets.env` bleiben unangetastet, Orphan-Erkennung, `adopt`, Plugin-Exitcodes und Perfdata, Benachrichtigungen (gemockt, Secrets nie im Log).
+1. **Unit-Tests mit Docker-Mock** (`bats`, ein Fake-`docker` im PATH): kein Änderung bedeutet No-op, eine Änderung betrifft nur diesen Stack, ungültige Compose-Datei verursacht keinen Neustart, automatischer Rollback-Pfad, manueller Rollback (Standard, `--to`, unbekannter Commit, Health-Gate-Fehler beim Rollback), kein erneuter Versuch desselben fehlgeschlagenen Trees, `ack` und sein Entfallen bei neuem Tree, Hold und automatisches Aufheben bei neuem Commit, `unhold`, Lock, `data/` und `secrets.env` bleiben unangetastet, Orphan-Erkennung, `adopt`, Plugin-Exitcodes und Perfdata, Benachrichtigungen (gemockt, Secrets nie im Log).
 2. **Integrationstest** (`tests/integration.sh`) mit echtem Docker und einem lokalen bare Git-Repo als Origin. Drei Mini-Stacks:
    - `ok-health`: kleiner Webserver mit funktionierendem Healthcheck.
    - `broken`: Healthcheck schlägt absichtlich fehl, erwartet Rollback und CRIT.
