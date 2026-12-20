@@ -318,7 +318,7 @@ FAKE
 
 @test "missing tools are reported in one message" {
   mkdir -p "$T/minbin"
-  for t in bash git flock logger hostname; do
+  for t in bash git flock logger hostname stat; do
     ln -s "$(command -v "$t")" "$T/minbin/$t"
   done
   PATH="$T/minbin" run gm status
@@ -348,4 +348,14 @@ FAKE
   PATH="$T/fakebin:$PATH" run gm run
   [ -s "$T/fd9.log" ]
   ! grep -q open "$T/fd9.log"
+}
+
+@test "missing stat is reported, since the config check needs it" {
+  mkdir -p "$T/minbin"
+  for t in bash git jq flock logger hostname; do
+    ln -s "$(command -v "$t")" "$T/minbin/$t"
+  done
+  PATH="$T/minbin" run gm status
+  [ "$status" -ne 0 ]
+  [[ $output == *"missing required tool(s): stat"* ]]
 }

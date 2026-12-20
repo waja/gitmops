@@ -52,7 +52,7 @@ now() {
 check_dependencies() {
   local t
   local -a missing=()
-  for t in git jq flock logger hostname; do
+  for t in git jq flock logger hostname stat; do
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
   done
   ((${#missing[@]} == 0)) || die "missing required tool(s): ${missing[*]}"
