@@ -20,15 +20,18 @@ response time. Reports are acknowledged and handled on a best-effort basis.
 ## Trust model
 
 gitmops is designed to run as root and apply whatever the stacks repository
-contains. A Compose file can mount host paths, publish ports and run privileged
-containers. Therefore:
+contains; its systemd unit does not drop privileges. Deployment is not
+implemented yet, so today gitmops only fetches the repository and records
+state and does not run anything from it. Once deployment exists, a Compose file
+can mount host paths, publish ports and run privileged containers. Therefore:
 
-- Anyone who can push to the branch gitmops follows can run arbitrary
-  containers as root on every host that follows it. This is by design, not a
-  vulnerability in gitmops.
+- Anyone who can modify the branch gitmops follows (directly or through an
+  accepted pull request) can effectively execute commands as root on every host
+  that follows it. This is by design, not a vulnerability in gitmops.
 - Protect that branch (pull requests required, restricted write access) and
   keep secrets out of the repository.
-- gitmops does not verify commit signatures.
+- gitmops does not itself verify commit signatures. It relies on the transport
+  (SSH or HTTPS) and on who is allowed to write to the branch.
 
 ## What counts as a vulnerability
 
