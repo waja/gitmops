@@ -45,8 +45,9 @@ Always write the name as `gitmops` (lowercase, ASCII).
   integration branch. Work happens on short-lived branches with a Draft pull
   request against `development`.
 - Pull requests into `master` must come from `development` of this repository.
-  The `release-source` check enforces that; it is meant to stop mistakes, not a
-  maintainer who edits the workflow in the same pull request.
+  The `release-source` check enforces that. It runs on `pull_request_target`,
+  so the workflow comes from the default branch and a pull request cannot
+  change it; it must never check out or execute pull request code.
 - Versioning follows Semantic Versioning 2.0.0 (`MAJOR.MINOR.PATCH`).
 
 ## Security
