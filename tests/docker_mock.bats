@@ -1,0 +1,80 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Tests of the fake docker itself, so the other tests can rely on it.
+
+load test_helper
+
+compose() {
+  docker compose -f "$STACK_ROOT/$1/container.conf/docker-compose.yml" \
+    -f "$STACK_ROOT/$1/container.conf/production.yml" "${@:2}"
+}
+
+@test "a call succeeds by default and is logged with its stack" {
+  run compose app config -q
+  [ "$status" -eq 0 ]
+  [ "$(cat "$DOCKER_LOG")" = "app compose -f $STACK_ROOT/app/container.conf/docker-compose.yml -f $STACK_ROOT/app/container.conf/production.yml config -q" ]
+}
+
+@test "a scripted failure hits only that stack and subcommand" {
+  docker_script app pull 1
+  run compose app pull
+  [ "$status" -eq 1 ]
+  [[ $output == *"app pull failed (1)"* ]]
+  run compose other pull
+  [ "$status" -eq 0 ]
+  run compose app up -d
+  [ "$status" -eq 0 ]
+}
+
+@test "a script for all stacks applies to every stack" {
+  docker_script '*' up 3
+  run compose app up -d
+  [ "$status" -eq 3 ]
+  run compose other up -d
+  [ "$status" -eq 3 ]
+}
+
+@test "a per-stack script wins over the script for all stacks" {
+  docker_script '*' up 3
+  docker_script app up 0
+  run compose app up -d
+  [ "$status" -eq 0 ]
+}
+
+@test "each call consumes one code and the last one repeats" {
+  docker_script app up 1 0
+  run compose app up -d
+  [ "$status" -eq 1 ]
+  run compose app up -d
+  [ "$status" -eq 0 ]
+  run compose app up -d
+  [ "$status" -eq 0 ]
+}
+
+@test "the stack falls back to the current directory name" {
+  mkdir -p "$T/somestack"
+  cd "$T/somestack"
+  docker_script somestack down 1
+  run docker compose down
+  cd "$BATS_TEST_DIRNAME"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$DOCKER_LOG")" = "somestack compose down" ]
+}
+
+@test "compose ps prints the scripted container ids" {
+  printf '%s\n' c1 c2 >"$DOCKER_MOCK_DIR/app.ps.out"
+  run compose app ps -q
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'c1\nc2')" ]
+}
+
+@test "anything but docker compose fails loudly and is logged" {
+  run docker run --rm alpine
+  [ "$status" -eq 99 ]
+  [[ $output == *"unsupported"* ]]
+  grep -q 'run --rm alpine' "$DOCKER_LOG"
+}
+
+@test "the mock is found before any real docker" {
+  [ "$(command -v docker)" = "$BATS_TEST_DIRNAME/mocks/docker" ]
+}

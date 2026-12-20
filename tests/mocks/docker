@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fake docker for the bats tests. Never talks to a Docker daemon.
+#
+# Every call is appended to $DOCKER_LOG as "<stack> <arguments>". The stack comes
+# from the first -f path (<root>/<stack>/container.conf/<file>), otherwise from
+# the name of the current directory.
+#
+# Exit codes are scripted with files in $DOCKER_MOCK_DIR:
+#   <stack>.<subcommand>   one exit code per line, e.g. "1" to make that call fail
+#   <subcommand>           the same for every stack, used if there is no per-stack file
+# Each call consumes the first line; the last line stays and repeats. Without a
+# file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
+# Anything but "docker compose ..." fails with 99 so unexpected calls are loud.
+set -euo pipefail
+: "${DOCKER_LOG:?}" "${DOCKER_MOCK_DIR:?}"
+
+all_args="$*"
+stack=""
+sub=""
+if [[ ${1:-} == compose ]]; then
+  shift
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -f | --file)
+        if [[ -z $stack ]]; then
+          dir=${2%/*}
+          [[ ${dir##*/} == container.conf ]] && dir=${dir%/*}
+          stack=${dir##*/}
+        fi
+        shift 2
+        ;;
+      -p | --project-name | --project-directory) shift 2 ;;
+      -*) shift ;;
+      *)
+        sub=$1
+        break
+        ;;
+    esac
+  done
+  [[ -n $stack ]] || stack=${PWD##*/}
+fi
+
+echo "${stack:--} $all_args" >>"$DOCKER_LOG"
+
+if [[ -z $sub ]]; then
+  echo "docker mock: unsupported call" >&2
+  exit 99
+fi
+
+script="$DOCKER_MOCK_DIR/$stack.$sub"
+[[ -f $script ]] || script="$DOCKER_MOCK_DIR/$sub"
+code=0
+if [[ -f $script ]]; then
+  mapfile -t lines <"$script"
+  code=${lines[0]:-0}
+  if ((${#lines[@]} > 1)); then
+    printf '%s\n' "${lines[@]:1}" >"$script"
+  fi
+fi
+
+if [[ $sub == ps && -f $DOCKER_MOCK_DIR/$stack.ps.out ]]; then
+  cat "$DOCKER_MOCK_DIR/$stack.ps.out"
+fi
+if ((code != 0)); then
+  echo "docker mock: $stack $sub failed ($code)" >&2
+fi
+exit "$code"
