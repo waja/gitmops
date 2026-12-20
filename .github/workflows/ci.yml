@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [development, master]
+
+permissions: {}
+
+jobs:
+  test:
+    name: shellcheck and bats
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install bats
+        run: sudo apt-get update && sudo apt-get install -y bats
+
+      - name: shellcheck
+        run: |
+          mapfile -t scripts < <(git ls-files | while read -r f; do
+            head -n1 "$f" | grep -qE '^#!.*\b(ba)?sh\b' && echo "$f"
+          done)
+          printf 'checking: %s\n' "${scripts[@]}"
+          shellcheck "${scripts[@]}"
+
+      - name: bats
+        run: |
+          shopt -s nullglob
+          tests=(tests/*.bats)
+          if ((${#tests[@]} == 0)); then
+            echo "no bats tests yet"
+          else
+            bats tests/
+          fi
