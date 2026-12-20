@@ -228,3 +228,20 @@ load test_helper
   run gm status
   [ "$status" -ne 0 ]
 }
+
+@test "adopt fails and writes no state when stack discovery fails" {
+  add_stack app
+  commit_push init
+  host_has app
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/git" <<'FAKE'
+#!/usr/bin/env bash
+for a in "$@"; do [[ $a == ls-tree ]] && exit 128; done
+exec /usr/bin/git "$@"
+FAKE
+  chmod +x "$T/fakebin/git"
+  PATH="$T/fakebin:$PATH" run gm adopt
+  [ "$status" -ne 0 ]
+  [[ $output != *adopted* ]]
+  [ ! -e "$STATE_DIR/state/app.json" ]
+}

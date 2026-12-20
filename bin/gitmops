@@ -274,11 +274,13 @@ cmd_status() {
 
 # Record the repo's current state as deployed for stacks that exist locally.
 cmd_adopt() {
-  local s tree commit
+  local s tree commit listing
   acquire_lock || die "another gitmops run is active"
   sync_repo || exit 1
   commit=$(g rev-parse HEAD)
+  listing=$(repo_stacks)
   while IFS= read -r s; do
+    [[ -n $s ]] || continue
     if [[ -d $STACK_ROOT/$s ]]; then
       tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
       state_write "$s" ok "$tree" "$commit"
@@ -287,7 +289,7 @@ cmd_adopt() {
     else
       echo "skipped $s (not present in $STACK_ROOT)"
     fi
-  done < <(repo_stacks)
+  done <<<"$listing"
 }
 
 main() {
