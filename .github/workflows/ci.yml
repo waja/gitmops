@@ -8,6 +8,11 @@ on:
 
 permissions: {}
 
+# Cancel superseded runs of a pull request, never a run on development or master.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: checks
@@ -48,6 +53,8 @@ jobs:
           done)
           printf 'checking: %s\n' "${scripts[@]}"
           shellcheck "${scripts[@]}"
+          # No shebang, so the file list above skips it.
+          shellcheck -s bash tests/test_helper.bash
 
       - name: bats
         run: bats tests/
