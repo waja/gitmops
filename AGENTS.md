@@ -47,10 +47,14 @@ Always write the name as `gitmops` (lowercase, ASCII).
 
 ## Security
 
-- Treat this repository as public at all times. Do not commit real hostnames,
-  domains, IP addresses, email addresses, credentials, tokens, keys or real
-  stack configuration. Use placeholders such as `example.org`, `host01`,
-  `192.0.2.0/24` and `user@example.org`.
+- This repository is public. Everything committed is visible to everyone: code,
+  docs, commit messages, issues and pull requests, test fixtures, example
+  configs and Git history. History cannot be cleaned up afterwards; whatever
+  was committed counts as published. When in doubt, ask before committing, and
+  check `git diff --staged` for private data before every commit.
+- Do not commit real hostnames, domains, IP addresses, email addresses,
+  credentials, tokens, keys or real stack configuration. Use placeholders such
+  as `example.org`, `host01`, `192.0.2.0/24` and `user@example.org`.
 - The reconciler must never touch a stack's `data/` directory or `secrets.env`.
 - Never print secrets to the journal, mail or console.
 
