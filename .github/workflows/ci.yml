@@ -9,7 +9,7 @@ permissions: {}
 
 jobs:
   test:
-    name: shellcheck and bats
+    name: checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
