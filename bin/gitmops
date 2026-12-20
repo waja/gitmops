@@ -3,11 +3,18 @@
 # gitmops - Your stacks, swept into shape.
 # Pull-based reconciler for Docker Compose stacks (reconciler core).
 set -euo pipefail
+# inherit_errexit below needs bash 4.4, so check before using it.
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+  echo "gitmops: bash 4.4 or newer is required (found $BASH_VERSION)" >&2
+  exit 1
+fi
 # Let command substitutions fail on errors too, so git failures are not swallowed.
 shopt -s inherit_errexit
 
 CONFIG_FILE="/etc/gitmops/gitmops.conf"
 CONFIG_EXPLICIT=0
+# Stack names end up in paths and command lines, so keep them boring.
+STACK_NAME_RE='^[a-z0-9][a-z0-9._-]*$'
 
 usage() {
   cat <<'USAGE'
@@ -41,6 +48,32 @@ now() {
   date -u +%Y-%m-%dT%H:%M:%SZ
 }
 
+# Fail with one clear message if a required tool is missing.
+check_dependencies() {
+  local t
+  local -a missing=()
+  for t in git jq flock logger hostname stat; do
+    command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+  done
+  ((${#missing[@]} == 0)) || die "missing required tool(s): ${missing[*]}"
+}
+
+# The config file is sourced as shell code: refuse one somebody else could edit.
+# Checks the already opened descriptor (fd 8), not the path, so the file cannot
+# be swapped between the check and the source.
+check_config_safe() {
+  local st owner mode
+  st=$(stat -L -c '%u %a' /dev/fd/8) || die "cannot stat config file: $1"
+  read -r owner mode <<<"$st"
+  # Root only trusts root; other users also trust their own files.
+  if ((owner != 0 && owner != EUID)); then
+    die "config file $1 must be owned by root or the user running gitmops"
+  fi
+  if ((8#$mode & 8#022)); then
+    die "config file $1 must not be writable by group or others (mode $mode)"
+  fi
+}
+
 load_config() {
   REPO_URL=""
   BRANCH="main"
@@ -50,8 +83,11 @@ load_config() {
   HOST_NAME=""
   STACK_ORDER_FIRST="traefik watchtower"
   if [[ -f $CONFIG_FILE ]]; then
+    exec 8<"$CONFIG_FILE" || die "cannot open config file: $CONFIG_FILE"
+    check_config_safe "$CONFIG_FILE"
     # shellcheck source=/dev/null
-    source "$CONFIG_FILE"
+    source /dev/fd/8
+    exec 8<&-
   elif [[ $CONFIG_EXPLICIT -eq 1 ]]; then
     die "config file not found: $CONFIG_FILE"
   fi
@@ -59,8 +95,10 @@ load_config() {
   : "${REPO_DIR:=$STATE_DIR/repo}"
 }
 
+# Close the lock descriptor (fd 9) for git, so no git child can outlive a run
+# and keep the lock.
 g() {
-  git -C "$REPO_DIR" "$@"
+  git -C "$REPO_DIR" "$@" 9>&-
 }
 
 have_repo() {
@@ -124,7 +162,7 @@ sync_repo() {
   mkdir -p "$STATE_DIR"
   if ! have_repo; then
     [[ -n $REPO_URL ]] || die "REPO_URL is not set"
-    if ! git clone --quiet --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>/dev/null; then
+    if ! git clone --quiet --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>/dev/null 9>&-; then
       repo_status_write fetch_failed
       log "error: clone failed, status=fetch_failed"
       echo "gitmops: clone of $REPO_URL failed" >&2
@@ -147,7 +185,14 @@ repo_stacks() {
   local -A present=()
   listing=$(g ls-tree -d --name-only HEAD "hosts/$HOST_NAME/")
   while IFS= read -r p; do
-    [[ -n $p ]] && names+=("${p##*/}")
+    [[ -n $p ]] || continue
+    s=${p##*/}
+    if [[ $s =~ $STACK_NAME_RE ]]; then
+      names+=("$s")
+    else
+      log "warning: ignoring stack with invalid name ${s@Q}"
+      echo "gitmops: ignoring stack with invalid name ${s@Q}" >&2
+    fi
   done <<<"$listing"
   for s in "${names[@]}"; do
     present[$s]=1
@@ -323,6 +368,7 @@ main() {
       exit 2
       ;;
   esac
+  check_dependencies
   load_config
   case $cmd in
     run) cmd_run ;;

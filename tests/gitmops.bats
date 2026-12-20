@@ -254,3 +254,108 @@ FAKE
   [[ $output != *adopted* ]]
   [ ! -e "$STATE_DIR/state/app.json" ]
 }
+
+@test "stacks with unsafe names are ignored and logged" {
+  add_stack app
+  add_stack "bad name"
+  add_stack "-dash"
+  add_stack Upper
+  add_stack .hidden
+  add_stack ok-1.2_x
+  commit_push init
+  run gm run
+  [ "$status" -ne 0 ]
+  run gm dry-run
+  [[ $output == *"app: would deploy (new)"* ]]
+  [[ $output == *"ok-1.2_x: would deploy (new)"* ]]
+  [[ $output != *"bad name: "* && $output != *"-dash: "* && $output != *"Upper: "* && $output != *".hidden: "* ]]
+  [[ $output == *"ignoring stack with invalid name"* ]]
+  grep -q "ignoring stack with invalid name" "$LOGGER_LOG"
+}
+
+@test "adopt skips stacks with unsafe names" {
+  add_stack app
+  add_stack "bad name"
+  commit_push init
+  host_has app
+  mkdir -p "$STACK_ROOT/bad name"
+  run gm adopt
+  [ "$status" -eq 0 ]
+  [[ $output == *"adopted app"* ]]
+  [[ $output != *"adopted bad"* ]]
+  [ ! -e "$STATE_DIR/state/bad name.json" ]
+}
+
+@test "config file writable by group or others is refused" {
+  chmod 664 "$T/gitmops.conf"
+  run gm status
+  [ "$status" -ne 0 ]
+  [[ $output == *"must not be writable"* ]]
+  chmod 646 "$T/gitmops.conf"
+  run gm status
+  [ "$status" -ne 0 ]
+  [[ $output == *"must not be writable"* ]]
+  chmod 600 "$T/gitmops.conf"
+  run gm status
+  [ "$status" -eq 0 ]
+}
+
+@test "unsafe config is not sourced" {
+  chmod 666 "$T/gitmops.conf"
+  echo "touch '$T/pwned'" >>"$T/gitmops.conf"
+  run gm status
+  [ "$status" -ne 0 ]
+  [ ! -e "$T/pwned" ]
+}
+
+@test "config file owned by someone else is refused" {
+  [ "$(id -u)" -eq 0 ] || skip "needs root to create a file owned by another user"
+  chown 65534 "$T/gitmops.conf"
+  run gm status
+  [ "$status" -ne 0 ]
+  [[ $output == *"must be owned by"* ]]
+}
+
+@test "missing tools are reported in one message" {
+  mkdir -p "$T/minbin"
+  for t in bash git flock logger hostname stat; do
+    ln -s "$(command -v "$t")" "$T/minbin/$t"
+  done
+  PATH="$T/minbin" run gm status
+  [ "$status" -ne 0 ]
+  [[ $output == *"missing required tool(s): jq"* ]]
+}
+
+@test "--help works without the required tools" {
+  mkdir -p "$T/minbin"
+  ln -s "$(command -v bash)" "$T/minbin/bash"
+  ln -s "$(command -v cat)" "$T/minbin/cat"
+  PATH="$T/minbin" run gm --help
+  [ "$status" -eq 0 ]
+}
+
+@test "git does not inherit the lock descriptor" {
+  add_stack app
+  commit_push init
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/git" <<FAKE
+#!/usr/bin/env bash
+if [[ -e /proc/self/fd/9 ]]; then echo open >>"$T/fd9.log"; else echo closed >>"$T/fd9.log"; fi
+exec /usr/bin/git "\$@"
+FAKE
+  chmod +x "$T/fakebin/git"
+  PATH="$T/fakebin:$PATH" run gm run
+  PATH="$T/fakebin:$PATH" run gm run
+  [ -s "$T/fd9.log" ]
+  ! grep -q open "$T/fd9.log"
+}
+
+@test "missing stat is reported, since the config check needs it" {
+  mkdir -p "$T/minbin"
+  for t in bash git jq flock logger hostname; do
+    ln -s "$(command -v "$t")" "$T/minbin/$t"
+  done
+  PATH="$T/minbin" run gm status
+  [ "$status" -ne 0 ]
+  [[ $output == *"missing required tool(s): stat"* ]]
+}
