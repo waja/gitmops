@@ -353,3 +353,56 @@ backup_count() {
   [ "$(backup_count)" -eq 2 ]
   [ ! -d "$old" ]
 }
+
+@test "BACKUP_KEEP that could wrap around in Bash arithmetic is refused" {
+  for v in 18446744073709551616 1000000 99999999999; do
+    printf 'BACKUP_KEEP=%s\n' "$v" >"$T/extra"
+    cp "$T/gitmops.conf" "$T/c2.conf"
+    cat "$T/extra" >>"$T/c2.conf"
+    chmod 600 "$T/c2.conf"
+    run "$BATS_TEST_DIRNAME/../bin/gitmops" -c "$T/c2.conf" status
+    [ "$status" -ne 0 ]
+    [[ $output == *"BACKUP_KEEP"* ]]
+  done
+  echo 'BACKUP_KEEP=999999' >>"$T/gitmops.conf"
+  gmfn load_config
+}
+
+@test "a STATE_DIR symlink is detected even with a trailing slash" {
+  prepare
+  mkdir -p "$T/elsewhere"
+  rm -rf "$STATE_DIR"
+  ln -s "$T/elsewhere" "$STATE_DIR"
+  sed -i "s|^STATE_DIR=.*|STATE_DIR=\"$STATE_DIR/\"|" "$T/gitmops.conf"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"symlink"* ]]
+  [ -z "$(ls -A "$T/elsewhere")" ]
+}
+
+@test "a committed container.conf symlink is refused before anything is changed" {
+  mkdir -p "$T/hostfiles" "$WORK/hosts/host01/app"
+  echo secret >"$T/hostfiles/host-only"
+  ln -s "$T/hostfiles" "$WORK/hosts/host01/app/container.conf"
+  commit_push "symlinked container.conf"
+  gmfn sync_repo
+  mkdir -p "$STACK_ROOT/app/container.conf"
+  echo deployed >"$STACK_ROOT/app/container.conf/docker-compose.yml"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"not a plain directory"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = deployed ]
+  [ ! -e "$STACK_ROOT/app/container.conf/host-only" ]
+  [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+}
+
+@test "a failing ensure_link fails the sync also when called inside an if" {
+  prepare
+  mkdir -p "$STACK_ROOT/app"
+  echo local >"$STACK_ROOT/app/docker-compose.yml"
+  run bash -c 'source "$1"; CONFIG_FILE=$2; load_config
+    if sync_stack_files app; then echo RESULT=ok; else echo RESULT=failed; fi' _ \
+    "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf"
+  [[ $output == *"RESULT=failed"* ]]
+  ! grep -q 'files synced' "$LOGGER_LOG"
+}

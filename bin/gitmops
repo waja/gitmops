@@ -92,9 +92,12 @@ load_config() {
   elif [[ $CONFIG_EXPLICIT -eq 1 ]]; then
     die "config file not found: $CONFIG_FILE"
   fi
+  # A trailing slash would make "[[ -L $STATE_DIR ]]" follow a symlink.
+  while [[ $STATE_DIR == */ && $STATE_DIR != / ]]; do STATE_DIR=${STATE_DIR%/}; done
   : "${HOST_NAME:=$(hostname -s)}"
   : "${REPO_DIR:=$STATE_DIR/repo}"
-  [[ $BACKUP_KEEP =~ ^[1-9][0-9]*$ ]] || die "BACKUP_KEEP must be a positive integer"
+  # At most 6 digits: a longer number could wrap around in Bash arithmetic.
+  [[ $BACKUP_KEEP =~ ^[1-9][0-9]{0,5}$ ]] || die "BACKUP_KEEP must be a positive integer up to 999999"
 }
 
 # Close the lock descriptor (fd 9) for git, so no git child can outlive a run
@@ -291,6 +294,13 @@ sync_stack_files() {
     echo "gitmops: stack $stack has no container.conf in the repo" >&2
     return 1
   fi
+  # A committed symlink would be followed by rsync (trailing slash) before
+  # --safe-links can filter anything.
+  if [[ -L $tmp/container.conf || ! -d $tmp/container.conf ]]; then
+    rm -rf -- "${tmp:?}"
+    echo "gitmops: container.conf of stack $stack is not a plain directory in the repo" >&2
+    return 1
+  fi
   mkdir -p "$stack_dir/container.conf"
   if [[ -n $(ls -A "$stack_dir/container.conf") ]]; then
     backup_root=$STATE_DIR/backups/$stack
@@ -338,8 +348,9 @@ sync_stack_files() {
   ((rc == 0)) || return 1
   # Only a successful sync may delete older backups.
   [[ -z $backup ]] || prune_backups "$backup_root"
-  ensure_link "$stack_dir" .env
-  ensure_link "$stack_dir" docker-compose.yml
+  # Explicit: errexit is off inside a function that is called from "if" or "||".
+  ensure_link "$stack_dir" .env || return 1
+  ensure_link "$stack_dir" docker-compose.yml || return 1
   log "stack=$stack files synced tree=${tree:0:7}"
 }
 
