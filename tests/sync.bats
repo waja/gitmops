@@ -406,3 +406,32 @@ backup_count() {
   [[ $output == *"RESULT=failed"* ]]
   ! grep -q 'files synced' "$LOGGER_LOG"
 }
+
+@test "a link that cannot be removed fails the sync, for dangling and wrong links" {
+  [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
+  prepare
+  gmfn sync_stack_files app
+  git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
+  commit_push "drop env"
+  gmfn sync_repo
+  # the stack directory is read-only, container.conf inside it stays writable
+  chmod 555 "$STACK_ROOT/app"
+  run bash -c 'source "$1"; CONFIG_FILE=$2; load_config
+    if sync_stack_files app; then echo RESULT=ok; else echo RESULT=failed; fi' _ \
+    "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf"
+  chmod 755 "$STACK_ROOT/app"
+  [[ $output == *"cannot remove dangling link"* ]]
+  [[ $output == *"RESULT=failed"* ]]
+  [ -L "$STACK_ROOT/app/.env" ]
+  ! grep -q 'files synced' "$LOGGER_LOG"
+  # a wrong link that cannot be replaced
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  ln -s somewhere-else "$STACK_ROOT/app/docker-compose.yml"
+  chmod 555 "$STACK_ROOT/app"
+  run bash -c 'source "$1"; CONFIG_FILE=$2; load_config
+    if sync_stack_files app; then echo RESULT=ok; else echo RESULT=failed; fi' _ \
+    "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf"
+  chmod 755 "$STACK_ROOT/app"
+  [[ $output == *"RESULT=failed"* ]]
+  [ "$(readlink "$STACK_ROOT/app/docker-compose.yml")" = somewhere-else ]
+}

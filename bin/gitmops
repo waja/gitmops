@@ -248,14 +248,20 @@ ensure_link() {
   if [[ ! -e $stack_dir/container.conf/$name ]]; then
     # The file left the repo: drop our own now dangling link, leave anything else.
     if [[ -L $stack_dir/$name && $(readlink "$stack_dir/$name") == "$target" ]]; then
-      rm -f -- "${stack_dir:?}/$name"
+      if ! rm -f -- "${stack_dir:?}/$name"; then
+        echo "gitmops: cannot remove dangling link $stack_dir/$name" >&2
+        return 1
+      fi
       echo "gitmops: removed dangling link $stack_dir/$name" >&2
     fi
     return 0
   fi
   if [[ -L $stack_dir/$name ]]; then
     [[ $(readlink "$stack_dir/$name") == "$target" ]] && return 0
-    rm -f -- "${stack_dir:?}/$name"
+    if ! rm -f -- "${stack_dir:?}/$name"; then
+      echo "gitmops: cannot replace link $stack_dir/$name" >&2
+      return 1
+    fi
   elif [[ -e $stack_dir/$name ]]; then
     echo "gitmops: $stack_dir/$name exists and is not a symlink, not touching it" >&2
     return 1
