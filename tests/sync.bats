@@ -275,3 +275,81 @@ FAKE
   [ -z "$(ls -A "$T/elsewhere")" ]
   [ ! -e "$STACK_ROOT/app" ]
 }
+
+# A fake cp that fails when it saves the stack files into a backup. With
+# CP_MODE=tree it copies fine but makes writing the tree file impossible.
+break_backup_cp() {
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/cp" <<FAKE
+#!/bin/bash
+if [[ \${@: -1} == */backups/*/container.conf ]]; then
+  if [[ \${CP_MODE:-} == tree ]]; then
+    $(command -v cp) "\$@" && mkdir "\$(dirname "\${@: -1}")/tree"
+    exit 0
+  fi
+  mkdir -p "\${@: -1}" && echo half >"\${@: -1}/docker-compose.yml"
+  exit 1
+fi
+exec $(command -v cp) "\$@"
+FAKE
+  chmod +x "$T/fakebin/cp"
+  export PATH="$T/fakebin:$PATH"
+}
+
+backup_count() {
+  find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | wc -l
+}
+
+@test "a failed backup stops the sync and leaves no incomplete backup" {
+  for mode in copy tree; do
+    rm -rf "$STACK_ROOT/app" "$STATE_DIR" "$T/fakebin"
+    prepare v1
+    gmfn sync_stack_files app
+    add_stack app v2
+    commit_push v2
+    gmfn sync_repo
+    before=$(backup_count 2>/dev/null || echo 0)
+    break_backup_cp
+    CP_MODE=$mode run gmfn sync_stack_files app
+    [ "$status" -ne 0 ]
+    [[ $output == *"backup of stack app failed"* ]]
+    # nothing was synced
+    [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+    # no half-written backup, no temp dir
+    [ "$(backup_count 2>/dev/null || echo 0)" -eq "$before" ]
+    [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+  done
+}
+
+@test "older backups survive a failed sync and a failed restore" {
+  echo 'BACKUP_KEEP=2' >>"$T/gitmops.conf"
+  prepare v1
+  gmfn sync_stack_files app
+  for v in v2 v3; do
+    add_stack app $v
+    commit_push $v
+    gmfn sync_repo
+    gmfn sync_stack_files app
+  done
+  [ "$(backup_count)" -eq 2 ]
+  old=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | head -n1)
+  add_stack app v4
+  commit_push v4
+  gmfn sync_repo
+  break_rsync
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  # the new backup is there, nothing was pruned
+  [ "$(backup_count)" -eq 3 ]
+  [ -d "$old" ]
+  BREAK_RESTORE=1 run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [ -d "$old" ]
+  [ "$(backup_count)" -eq 4 ]
+  # a successful sync prunes down to BACKUP_KEEP again
+  export PATH=${PATH#"$T/fakebin:"}
+  rm -rf "$T/fakebin"
+  gmfn sync_stack_files app
+  [ "$(backup_count)" -eq 2 ]
+  [ ! -d "$old" ]
+}
