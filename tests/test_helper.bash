@@ -58,7 +58,8 @@ CONF
 
 teardown() {
   # Only remove what this setup allocated.
-  if [[ -n ${T:-} && $T == /tmp/mopstest/* ]]; then
+  # Exactly one plain directory name below the root: no "..", no trailing slash.
+  if [[ -n ${T:-} && $T =~ ^/tmp/mopstest/[^/.][^/]*$ ]]; then
     rm -rf -- "$T"
   fi
 }

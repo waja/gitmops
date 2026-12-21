@@ -69,15 +69,26 @@ load test_helper
   [ "$(cat "$T/victim/file")" = keep ]
 }
 
-@test "teardown only removes directories below /tmp/mopstest" {
-  run env HELPER="$BATS_TEST_DIRNAME/test_helper.bash" bash -c '
-    source "$HELPER"
-    d=$(mktemp -d)
-    T=$d
-    teardown
-    [ -d "$d" ]; r=$?
-    rmdir "$d"; exit $r'
-  [ "$status" -eq 0 ]
+@test "teardown only removes one plain directory directly below /tmp/mopstest" {
+  # A fake rm records its arguments, so nothing real is at risk.
+  try() {
+    env HELPER="$BATS_TEST_DIRNAME/test_helper.bash" VALUE=$1 bash -c '
+      source "$HELPER"
+      rm() { echo "rm $*"; }
+      T=$VALUE
+      teardown'
+  }
+  for bad in /tmp/mopstest /tmp/mopstest/ /tmp/mopstest/../x /tmp/mopstest/.hidden \
+    /tmp/mopstest/a/b /tmp/mopstest/a/ /tmp/other/x /etc ""; do
+    run try "$bad"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ] || {
+      echo "removed ${bad@Q}: $output"
+      false
+    }
+  done
+  run try /tmp/mopstest/tmp.abc123
+  [ "$output" = "rm -rf -- /tmp/mopstest/tmp.abc123" ]
 }
 
 @test "a test root created by someone else in the meantime is still checked" {
