@@ -104,3 +104,35 @@ adopted() {
   [ "$status" -eq 0 ]
   [[ $output == *"last_ok_age="* ]]
 }
+
+@test "existing permissive backup directories are restricted to 0700, links are not followed" {
+  adopted
+  # as an older version could have left them
+  mkdir -p "$STATE_DIR/backups/app/20240101T000000.1" "$STATE_DIR/backups/web" \
+    "$STATE_DIR/unrelated" "$T/outside"
+  echo saved >"$STATE_DIR/backups/app/20240101T000000.1/tree"
+  ln -s "$T/outside" "$STATE_DIR/backups/linked"
+  chmod 755 "$STATE_DIR/backups" "$STATE_DIR/backups/web" "$STATE_DIR/unrelated" "$T/outside"
+  chmod 775 "$STATE_DIR/backups/app"
+  chmod 755 "$STATE_DIR/backups/app/20240101T000000.1"
+  gm adopt >/dev/null
+  [ "$(mode "$STATE_DIR/backups")" = 700 ]
+  [ "$(mode "$STATE_DIR/backups/app")" = 700 ]
+  [ "$(mode "$STATE_DIR/backups/web")" = 700 ]
+  # not followed, not touched: the link target, the link, deeper levels, other paths
+  [ "$(mode "$T/outside")" = 755 ]
+  [ -L "$STATE_DIR/backups/linked" ]
+  [ "$(mode "$STATE_DIR/backups/app/20240101T000000.1")" = 755 ]
+  [ "$(mode "$STATE_DIR/unrelated")" = 755 ]
+  [ "$(cat "$STATE_DIR/backups/app/20240101T000000.1/tree")" = saved ]
+}
+
+@test "a symlinked backups root is not followed either" {
+  adopted
+  mkdir -p "$T/outside/app"
+  chmod 755 "$T/outside" "$T/outside/app"
+  ln -s "$T/outside" "$STATE_DIR/backups"
+  gm adopt >/dev/null
+  [ "$(mode "$T/outside")" = 755 ]
+  [ "$(mode "$T/outside/app")" = 755 ]
+}

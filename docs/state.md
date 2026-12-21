@@ -9,14 +9,17 @@ STATE_DIR/               0711  others may pass through, not list
     <stack>.json         0644  one per stack
     _repo.json           0644  the host's repository status
   repo/                  0700  clone of the stacks repo
-  backups/<stack>/       0700  files saved before each sync
+  backups/               0700  files saved before each sync
+    <stack>/             0700
   gitmops.lock           0600  run lock
 ```
 
 The state files hold no secrets (stack name, status, tree and commit hashes,
 times). Everything else stays private to the owner. All state files are
 replaced atomically (temp file, then `mv`) and keep these modes whatever the
-umask is.
+umask is. Backup directories left by an older version with looser modes are
+set to 0700 on the next run (the root and the per-stack level only; symlinks
+are skipped, never followed).
 
 All times are UTC in the form `2026-01-31T12:00:00Z`. Readers treat any other
 form as invalid.

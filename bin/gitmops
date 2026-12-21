@@ -127,6 +127,20 @@ state_dirs() {
   mkdir -p "$STATE_DIR/state"
   chmod 0711 "$STATE_DIR"
   chmod 0755 "$STATE_DIR/state"
+  harden_backups || return 1
+}
+
+# Backup directories from an older version may be more open than 0700. Fix the
+# backups root and the per-stack directories; symlinks are skipped, never
+# followed, and nothing below those two levels or outside STATE_DIR is touched.
+harden_backups() {
+  local d
+  # The glob below would expand inside a linked root.
+  [[ ! -L $STATE_DIR/backups ]] || return 0
+  for d in "$STATE_DIR/backups" "$STATE_DIR"/backups/*; do
+    [[ -d $d && ! -L $d ]] || continue
+    chmod 0700 -- "$d" || return 1
+  done
 }
 
 # Put a finished temp file in place. mktemp makes it 0600; state files carry no
