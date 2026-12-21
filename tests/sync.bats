@@ -171,6 +171,12 @@ prepare() {
   [ -z "$(ls -A "$STACK_ROOT")" ]
 }
 
+# Fails if "files synced" was logged. The log file does not exist if nothing was
+# logged. A plain "! grep" would not do: errexit ignores a negated command.
+no_sync_logged() {
+  [ ! -e "$LOGGER_LOG" ] || [ "$(grep -c 'files synced' "$LOGGER_LOG")" -eq 0 ]
+}
+
 # A fake rsync that fails the sync call after writing part of the new files.
 break_rsync() {
   mkdir -p "$T/fakebin"
@@ -404,13 +410,15 @@ backup_count() {
     if sync_stack_files app; then echo RESULT=ok; else echo RESULT=failed; fi' _ \
     "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf"
   [[ $output == *"RESULT=failed"* ]]
-  ! grep -q 'files synced' "$LOGGER_LOG"
+  no_sync_logged
 }
 
 @test "a link that cannot be removed fails the sync, for dangling and wrong links" {
   [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
   prepare
   gmfn sync_stack_files app
+  # the setup sync logged "files synced"; only the failing one is checked
+  : >"$LOGGER_LOG"
   git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
   commit_push "drop env"
   gmfn sync_repo
@@ -423,7 +431,7 @@ backup_count() {
   [[ $output == *"cannot remove dangling link"* ]]
   [[ $output == *"RESULT=failed"* ]]
   [ -L "$STACK_ROOT/app/.env" ]
-  ! grep -q 'files synced' "$LOGGER_LOG"
+  no_sync_logged
   # a wrong link that cannot be replaced
   rm "$STACK_ROOT/app/docker-compose.yml"
   ln -s somewhere-else "$STACK_ROOT/app/docker-compose.yml"
