@@ -1,12 +1,45 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Shared setup for the bats tests. Everything lives under /tmp/mopstest.
 
+# /tmp is shared, so do not trust a pre-existing /tmp/mopstest blindly: it must be a
+# real directory (not a symlink), owned by the user running the tests, and not writable by others.
+# Usage: mopstest_root DIR
+mopstest_root() {
+  local root=$1 st owner mode
+  if [[ ! -e $root && ! -L $root ]]; then
+    # Another test process may create it first: that is fine, but the checks
+    # below still run on whatever is there.
+    mkdir -m 700 "$root" 2>/dev/null || true
+  fi
+  if [[ -L $root || ! -d $root ]]; then
+    echo "$root must be a real directory, not a symlink" >&2
+    return 1
+  fi
+  st=$(stat -c '%u %a' "$root")
+  read -r owner mode <<<"$st"
+  if ((owner != EUID)); then
+    echo "$root is owned by uid $owner, expected $EUID" >&2
+    return 1
+  fi
+  if ((8#$mode & 8#022)); then
+    echo "$root is writable by group or others (mode $mode); run: chmod 700 $root" >&2
+    return 1
+  fi
+}
+
 setup() {
-  mkdir -p /tmp/mopstest
+  # A T from the caller's environment must never reach teardown's rm -rf, not
+  # even if the check below fails.
+  unset T
+  mopstest_root /tmp/mopstest
   T=$(mktemp -d -p /tmp/mopstest)
   export T
   export PATH="$BATS_TEST_DIRNAME/mocks:$PATH"
   export LOGGER_LOG="$T/journal.log"
+  export DOCKER_LOG="$T/docker.log"
+  export DOCKER_MOCK_DIR="$T/docker-mock"
+  mkdir -p "$DOCKER_MOCK_DIR"
+  : >"$DOCKER_LOG"
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.org
   export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.org
   ORIGIN="$T/origin.git"
@@ -28,7 +61,11 @@ CONF
 }
 
 teardown() {
-  rm -rf "$T"
+  # Only remove what this setup allocated.
+  # Exactly one plain directory name below the root: no "..", no trailing slash.
+  if [[ -n ${T:-} && $T =~ ^/tmp/mopstest/[^/.][^/]*$ ]]; then
+    rm -rf -- "$T"
+  fi
 }
 
 gm() {
@@ -62,4 +99,14 @@ snapshot() {
 gmfn() {
   bash -c 'source "$1"; CONFIG_FILE=$2; shift 2; load_config; "$@"' _ \
     "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf" "$@"
+}
+
+# docker_script STACK SUBCOMMAND CODE...: script the exit codes of the fake docker.
+# STACK "*" applies to every stack. Each call consumes one code, the last repeats.
+docker_script() {
+  local stack=$1 sub=$2 name
+  shift 2
+  name=$sub
+  [[ $stack == '*' ]] || name=$stack.$sub
+  printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/$name"
 }
