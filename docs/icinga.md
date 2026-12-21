@@ -12,8 +12,8 @@ check_gitmops [-d STATE_DIR] [--max-age MINUTES] [--pending-warn MINUTES]
 Output is one line plus perfdata, for example:
 
 ```
-GITMOPS OK - 4 stack(s) ok | stacks=4 ok=4 warn=0 crit=0 unknown=0 acked=0 last_run_age=120s;;1800
-GITMOPS CRITICAL - CRIT: app=failed | stacks=4 ok=3 warn=0 crit=1 unknown=0 acked=0 last_run_age=120s;;1800
+GITMOPS OK - 4 stack(s) ok | stacks=4 ok=4 warn=0 crit=0 unknown=0 acked=0 last_run_age=120s last_ok_age=120s;;1800
+GITMOPS CRITICAL - CRIT: app=failed | stacks=4 ok=3 warn=0 crit=1 unknown=0 acked=0 last_run_age=120s last_ok_age=120s;;1800
 ```
 
 ## What it reports
@@ -27,8 +27,8 @@ GITMOPS CRITICAL - CRIT: app=failed | stacks=4 ok=3 warn=0 crit=1 unknown=0 acke
 | `held` (after a manual rollback), `orphan` (removed from the repo) | WARNING |
 | repo status `fetch_failed` | WARNING |
 | a new commit not deployed for longer than `--pending-warn` (default 30 min) | WARNING |
-| last run older than `--max-age` (default 30 min) | CRITICAL |
-| state directory or `_repo.json` missing, unreadable JSON, unknown status | UNKNOWN |
+| last successful fetch (`last_ok`) older than `--max-age` (default 30 min) | CRITICAL |
+| state directory or `_repo.json` missing, unreadable JSON, unknown status, no successful fetch recorded, an invalid or future `last_ok` or `pending_since` | UNKNOWN |
 
 If several apply, CRITICAL wins over UNKNOWN, and UNKNOWN over WARNING. All
 affected stacks are listed. The default of 30 minutes assumes the timer runs
@@ -41,21 +41,21 @@ stack are not hidden.
 
 ## State fields the plugin reads
 
-Per stack, `state/<stack>.json`:
+See [state.md](state.md) for the files, the fields and their lifecycle. The
+plugin uses `status`, `failed_tree`, `ack.tree` and `pending_since` per stack
+and `status`, `time` and `last_ok` from `_repo.json`.
 
-| Field | Meaning |
-| --- | --- |
-| `status` | one of the states above |
-| `failed_tree` | tree hash that failed (set with `failed` and `rolled_back`) |
-| `ack.tree` | tree hash that was acknowledged; counts only if equal to `failed_tree` |
-| `pending_since` | ISO time since when a new commit waits to be deployed (optional) |
-
-`state/_repo.json` has `status` (`ok` or `fetch_failed`) and `time` of the last
-run, written as `2026-01-31T12:00:00Z` (UTC). Any other time format is UNKNOWN.
+The stale-run check uses `last_ok`, the last successful fetch, and not `time`,
+the last attempt. Repeated failed fetches therefore end in CRITICAL once
+`last_ok` is older than `--max-age`, and a failed fetch alone is a WARNING.
 
 `failed_tree`, `ack` and `pending_since` are written by the deploy parts of
 gitmops (build-order step 3), which are not merged yet. Until then the plugin
 reports `ok`, `orphan` and the repo state.
+
+Perfdata: `last_run_age` is the age of the last attempt, `last_ok_age` the age
+of the last successful fetch (with the CRITICAL threshold). `last_ok_age` is
+left out if `last_ok` is missing or invalid.
 
 ## Icinga 2 example
 
@@ -88,6 +88,7 @@ object Host "host01.example.org" {
 
 ## Permissions
 
-The state files are written with mode 0600 for now, so only root can read them.
-Run the check as root (for example through a sudo rule that allows exactly
-`/usr/local/bin/check_gitmops`) or see `docs/open-questions.md`.
+`/var/lib/gitmops` is `0711` and `state/` is `0755` with `0644` files, so the
+Icinga agent user can read the state without being root. The clone, the backups
+and the lock file stay private (`0700`, `0700`, `0600`). Details in
+[state.md](state.md).

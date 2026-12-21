@@ -45,6 +45,11 @@ can mount host paths, publish ports and run privileged containers. Therefore:
   trusted (`SUDO_USER` is ignored).
 - Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
+- `STATE_DIR` is `0711` and `state/` is `0755` with `0644` JSON files, so a
+  monitoring user can read the status. They hold no secrets. The clone, the
+  backups and the lock file are private to the owner: the lock file must not be
+  openable by others, because anyone who can open it could hold the lock and
+  block runs. See `docs/state.md`.
 
 ## What counts as a vulnerability
 

@@ -120,16 +120,32 @@ state_get() {
   fi
 }
 
+# STATE_DIR is closed (0711: others may only pass through), state/ is readable
+# for everyone so the monitoring user can read the JSON files. The clone, the
+# backups and the lock file stay private to the owner.
+state_dirs() {
+  mkdir -p "$STATE_DIR/state"
+  chmod 0711 "$STATE_DIR"
+  chmod 0755 "$STATE_DIR/state"
+}
+
+# Put a finished temp file in place. mktemp makes it 0600; state files carry no
+# secrets and are read by the monitoring user, so they are 0644.
+state_commit() {
+  chmod 0644 "$1"
+  mv -f "$1" "$2"
+}
+
 # Write a fresh state file: stack status tree commit
 state_write() {
   local f tmp
   f=$(state_file "$1")
-  mkdir -p "${f%/*}"
+  state_dirs
   tmp=$(mktemp "$f.XXXXXX")
   jq -n --arg stack "$1" --arg status "$2" --arg tree "$3" --arg commit "$4" \
     --arg time "$(now)" \
     '{stack: $stack, status: $status, tree: $tree, commit: $commit, time: $time}' >"$tmp"
-  mv -f "$tmp" "$f"
+  state_commit "$tmp" "$f"
 }
 
 # Change only status and time of an existing state file: stack status
@@ -138,21 +154,28 @@ state_set_status() {
   f=$(state_file "$1")
   tmp=$(mktemp "$f.XXXXXX")
   jq --arg s "$2" --arg t "$(now)" '.status = $s | .time = $t' "$f" >"$tmp"
-  mv -f "$tmp" "$f"
+  state_commit "$tmp" "$f"
 }
 
 # Repo-level status (ok, fetch_failed) lives in state/_repo.json.
 repo_status_write() {
-  local f tmp head=""
+  local f tmp head="" ts last_ok=""
   f=$(state_file _repo)
-  mkdir -p "${f%/*}"
+  state_dirs
   if have_repo; then
     head=$(g rev-parse HEAD 2>/dev/null || true)
   fi
+  ts=$(now)
+  # time is the last attempt; last_ok is the last successful fetch and fast-forward.
+  if [[ $1 == ok ]]; then
+    last_ok=$ts
+  else
+    last_ok=$(state_get _repo last_ok 2>/dev/null || true)
+  fi
   tmp=$(mktemp "$f.XXXXXX")
-  jq -n --arg status "$1" --arg head "$head" --arg time "$(now)" \
-    '{status: $status, head: $head, time: $time}' >"$tmp"
-  mv -f "$tmp" "$f"
+  jq -n --arg status "$1" --arg head "$head" --arg time "$ts" --arg last_ok "$last_ok" \
+    '{status: $status, head: $head, time: $time} + (if $last_ok == "" then {} else {last_ok: $last_ok} end)' >"$tmp"
+  state_commit "$tmp" "$f"
 }
 
 # ---- git -------------------------------------------------------------------
@@ -174,7 +197,7 @@ sync_repo() {
   mkdir -p "$STATE_DIR"
   if ! have_repo; then
     [[ -n $REPO_URL ]] || die "REPO_URL is not set"
-    if ! err=$(git clone --quiet --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>&1 9>&-); then
+    if ! err=$(umask 077 && git clone --quiet --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>&1 9>&-); then
       repo_status_write fetch_failed
       log "error: clone failed, status=fetch_failed: $(one_line "$err")"
       echo "gitmops: clone of $(redact <<<"$REPO_URL") failed: $(one_line "$err")" >&2
@@ -187,6 +210,7 @@ sync_repo() {
     echo "gitmops: fetch or fast-forward failed: $(one_line "$err")" >&2
     return 1
   fi
+  chmod 0700 "$REPO_DIR"
   repo_status_write ok
 }
 
@@ -253,8 +277,15 @@ plan() {
 # ---- commands --------------------------------------------------------------
 
 acquire_lock() {
+  local old_umask
   mkdir -p "$STATE_DIR"
+  # Others may pass through STATE_DIR, and anyone who can open the file can
+  # flock it: keep the lock file private.
+  old_umask=$(umask)
+  umask 077
   exec 9>"$STATE_DIR/gitmops.lock"
+  umask "$old_umask"
+  chmod 0600 "$STATE_DIR/gitmops.lock"
   flock -n 9
 }
 

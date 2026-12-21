@@ -1,0 +1,106 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# What the reconciler writes into STATE_DIR: permissions and the repo status.
+
+load test_helper
+
+mode() { stat -c %a "$1"; }
+
+# adopted: one stack in the repo and on the host, adopted once
+adopted() {
+  add_stack app v1
+  commit_push "app v1"
+  host_has app
+  gm adopt >/dev/null
+}
+
+@test "state files are 0644 in a 0755 state/, STATE_DIR is only passable, the rest is private" {
+  adopted
+  [ "$(mode "$STATE_DIR")" = 711 ]
+  [ "$(mode "$STATE_DIR/state")" = 755 ]
+  [ "$(mode "$STATE_DIR/state/app.json")" = 644 ]
+  [ "$(mode "$STATE_DIR/state/_repo.json")" = 644 ]
+  [ "$(mode "$STATE_DIR/repo")" = 700 ]
+}
+
+@test "the permissions do not depend on the umask" {
+  add_stack app v1
+  commit_push "app v1"
+  host_has app
+  for u in 000 002 077; do
+    rm -rf "$STATE_DIR"
+    (
+      umask "$u"
+      gm adopt >/dev/null
+    )
+    [ "$(mode "$STATE_DIR")" = 711 ]
+    [ "$(mode "$STATE_DIR/state")" = 755 ]
+    [ "$(mode "$STATE_DIR/state/app.json")" = 644 ]
+    [ "$(mode "$STATE_DIR/state/_repo.json")" = 644 ]
+    [ "$(mode "$STATE_DIR/repo")" = 700 ]
+    [ "$(mode "$STATE_DIR/gitmops.lock")" = 600 ]
+  done
+}
+
+@test "replacing a state file keeps it at 0644" {
+  adopted
+  chmod 600 "$STATE_DIR/state/app.json" "$STATE_DIR/state/_repo.json"
+  git -C "$WORK" rm -rq hosts/host01/app
+  commit_push "remove app"
+  gm run
+  [ "$(jq -r .status "$STATE_DIR/state/app.json")" = orphan ]
+  [ "$(mode "$STATE_DIR/state/app.json")" = 644 ]
+  [ "$(mode "$STATE_DIR/state/_repo.json")" = 644 ]
+}
+
+@test "directories and files left by an older version are tightened or opened as needed" {
+  adopted
+  chmod 700 "$STATE_DIR"
+  chmod 755 "$STATE_DIR/repo"
+  chmod 644 "$STATE_DIR/gitmops.lock"
+  gm run
+  [ "$(mode "$STATE_DIR")" = 711 ]
+  [ "$(mode "$STATE_DIR/repo")" = 700 ]
+  [ "$(mode "$STATE_DIR/gitmops.lock")" = 600 ]
+}
+
+@test "last_ok is the last successful fetch, time the last attempt" {
+  adopted
+  ok1=$(jq -r .last_ok "$STATE_DIR/state/_repo.json")
+  [ "$ok1" = "$(jq -r .time "$STATE_DIR/state/_repo.json")" ]
+  mv "$ORIGIN" "$T/origin.gone"
+  sleep 1
+  run gm run
+  [ "$status" -ne 0 ]
+  [ "$(jq -r .status "$STATE_DIR/state/_repo.json")" = fetch_failed ]
+  [ "$(jq -r .last_ok "$STATE_DIR/state/_repo.json")" = "$ok1" ]
+  [ "$(jq -r .time "$STATE_DIR/state/_repo.json")" != "$ok1" ]
+  sleep 1
+  run gm run
+  [ "$(jq -r .last_ok "$STATE_DIR/state/_repo.json")" = "$ok1" ]
+  mv "$T/origin.gone" "$ORIGIN"
+  sleep 1
+  gm run
+  [ "$(jq -r .status "$STATE_DIR/state/_repo.json")" = ok ]
+  [ "$(jq -r .last_ok "$STATE_DIR/state/_repo.json")" != "$ok1" ]
+  [ "$(mode "$STATE_DIR/state/_repo.json")" = 644 ]
+}
+
+@test "a failed first clone has no last_ok, and a broken _repo.json does not stop the status write" {
+  rm -rf "$ORIGIN"
+  run gm run
+  [ "$status" -ne 0 ]
+  [ "$(jq -r .status "$STATE_DIR/state/_repo.json")" = fetch_failed ]
+  [ "$(jq 'has("last_ok")' "$STATE_DIR/state/_repo.json")" = false ]
+  echo '{broken' >"$STATE_DIR/state/_repo.json"
+  run gm run
+  [ "$status" -ne 0 ]
+  [ "$(jq -r .status "$STATE_DIR/state/_repo.json")" = fetch_failed ]
+}
+
+@test "the plugin accepts what the reconciler writes, run as another user would read it" {
+  adopted
+  run "$BATS_TEST_DIRNAME/../bin/check_gitmops" -d "$STATE_DIR"
+  [ "$status" -eq 0 ]
+  [[ $output == *"last_ok_age="* ]]
+}

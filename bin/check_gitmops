@@ -7,7 +7,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 STATE_DIR=/var/lib/gitmops
-MAX_AGE=30      # minutes since the last run before CRITICAL
+MAX_AGE=30      # minutes since the last successful fetch before CRITICAL
 PENDING_WARN=30 # minutes a new commit may wait before WARNING
 
 usage() {
@@ -16,7 +16,8 @@ Usage: check_gitmops [-d STATE_DIR] [--max-age MINUTES] [--pending-warn MINUTES]
 
 Checks the state files of gitmops (STATE_DIR/state/*.json).
   -d, --state-dir DIR     state directory (default /var/lib/gitmops)
-  --max-age MINUTES       CRITICAL if the last run is older (default 30)
+  --max-age MINUTES       CRITICAL if the last successful fetch is older
+                          (default 30)
   --pending-warn MINUTES  WARNING if a new commit is not deployed after this
                           long (default 30)
   -h, --help              this text
@@ -64,8 +65,13 @@ done
 
 command -v jq >/dev/null || unknown "jq is not installed"
 
+# A timestamp may be this far ahead of our clock (steps, rounding) before it
+# counts as "in the future".
+SKEW=60
+
 # Seconds since a time in the format gitmops writes (2026-01-31T12:00:00Z),
 # empty if it is not exactly that: date -d would accept "" and "yesterday".
+# Negative if the time is in the future.
 age_of() {
   local ts now
   [[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 0
@@ -94,18 +100,35 @@ run_age=""
 if [[ ! -f $repo ]]; then
   unknown "no $repo, gitmops has not completed a run yet"
 fi
-repo_fields=$(jq -r '[.status // "", .time // ""] | join("|")' "$repo" 2>/dev/null) ||
+repo_fields=$(jq -r '[.status // "", .time // "", .last_ok // ""] | join("|")' "$repo" 2>/dev/null) ||
   unknown "$repo is not valid JSON"
-IFS='|' read -r repo_status repo_time <<<"$repo_fields"
+IFS='|' read -r repo_status repo_time repo_last_ok <<<"$repo_fields"
+# time is the last attempt, last_ok the last successful fetch. A file from
+# before last_ok existed counts its time as last_ok if the status is ok.
 run_age=$(age_of "$repo_time")
 [[ -n $run_age ]] || unknown "$repo has no valid time"
+if [[ -z $repo_last_ok && $repo_status == ok ]]; then
+  repo_last_ok=$repo_time
+fi
+ok_age=""
 case $repo_status in
   ok) ;;
   fetch_failed) add warn "repo=fetch_failed" ;;
   *) add unknown "repo=${repo_status:-none}" ;;
 esac
-if ((run_age > MAX_AGE * 60)); then
-  add crit "last run $((run_age / 60)) min ago"
+if [[ -z $repo_last_ok ]]; then
+  add unknown "no successful fetch recorded"
+else
+  ok_age=$(age_of "$repo_last_ok")
+  if [[ -z $ok_age ]]; then
+    add unknown "last_ok is not a valid time"
+    ok_age=""
+  elif ((ok_age < -SKEW)); then
+    add unknown "last_ok is in the future"
+    ok_age=""
+  elif ((ok_age > MAX_AGE * 60)); then
+    add crit "last successful fetch $((ok_age / 60)) min ago"
+  fi
 fi
 
 # --- stacks ---
@@ -139,6 +162,9 @@ for f in "$dir"/*.json; do
     pending_age=$(age_of "$pending_since")
     if [[ -z $pending_age ]]; then
       level=unknown
+    elif ((pending_age < -SKEW)); then
+      add unknown "$name=pending_since in the future"
+      continue
     elif ((pending_age > PENDING_WARN * 60)); then
       add warn "$name=pending $((pending_age / 60)) min"
       continue
@@ -175,6 +201,7 @@ if [[ -z $msg ]]; then
   msg="$total stack(s) ok"
   ((acked == 0)) || msg+=" ($acked acknowledged)"
 fi
-perf="stacks=$total ok=$n_ok warn=$n_warn crit=$n_crit unknown=$n_unknown acked=$acked last_run_age=${run_age}s;;$((MAX_AGE * 60))"
+perf="stacks=$total ok=$n_ok warn=$n_warn crit=$n_crit unknown=$n_unknown acked=$acked last_run_age=${run_age}s"
+[[ -z $ok_age ]] || perf+=" last_ok_age=${ok_age}s;;$((MAX_AGE * 60))"
 echo "GITMOPS $state - $msg | $perf"
 exit "$code"

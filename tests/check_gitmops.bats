@@ -15,10 +15,15 @@ ago() {
   date -u -d "$1 minutes ago" +%Y-%m-%dT%H:%M:%SZ
 }
 
-# repo STATUS [MINUTES_AGO]
+# repo STATUS [MINUTES_AGO [LAST_OK_MINUTES_AGO]]: time is the last attempt;
+# last_ok is only written when given (old files have none).
 repo() {
   mkdir -p "$STATE_DIR/state"
   jq -n --arg s "$1" --arg t "$(ago "${2:-1}")" '{status: $s, head: "abc", time: $t}' >"$STATE_DIR/state/_repo.json"
+  if [[ -n ${3:-} ]]; then
+    jq --arg t "$(ago "$3")" '. + {last_ok: $t}' "$STATE_DIR/state/_repo.json" >"$T/r.json"
+    mv "$T/r.json" "$STATE_DIR/state/_repo.json"
+  fi
 }
 
 # stack NAME STATUS [JSON merged into the file]
@@ -59,7 +64,7 @@ stack() {
   [ "$status" -eq 0 ]
   [ "${#lines[@]}" -eq 1 ]
   [[ $output == "GITMOPS OK - 2 stack(s) ok | stacks=2 ok=2 warn=0 crit=0 unknown=0 acked=0 last_run_age="* ]]
-  [[ $output == *";;1800" ]]
+  [[ $output =~ last_run_age=[0-9]+s\ last_ok_age=[0-9]+s\;\;1800$ ]]
 }
 
 @test "failed, rolled_back, invalid, pull_failed and skipped are CRITICAL" {
@@ -83,7 +88,7 @@ stack() {
 }
 
 @test "a failed fetch is WARNING" {
-  repo fetch_failed
+  repo fetch_failed 1 5
   stack app ok
   run chk
   [ "$status" -eq 1 ]
@@ -95,7 +100,7 @@ stack() {
   stack app ok
   run chk
   [ "$status" -eq 2 ]
-  [[ $output == *"last run 31 min ago"* ]]
+  [[ $output == *"last successful fetch 31 min ago"* ]]
   run chk --max-age 60
   [ "$status" -eq 0 ]
   repo ok 5
@@ -218,4 +223,70 @@ stack() {
     run chk
     [ "$status" -eq 3 ]
   done
+}
+
+@test "repeated fetch failures turn CRITICAL once last_ok is stale, however fresh time is" {
+  stack app ok
+  repo fetch_failed 1 10
+  run chk
+  [ "$status" -eq 1 ]
+  [[ $output == *"last_ok_age=6"* ]]
+  repo fetch_failed 1 45
+  run chk
+  [ "$status" -eq 2 ]
+  [[ $output == *"CRIT: last successful fetch 45 min ago"* && $output == *"WARN: repo=fetch_failed"* ]]
+  # --max-age applies to last_ok
+  run chk --max-age 60
+  [ "$status" -eq 1 ]
+}
+
+@test "last_ok decides, not time: a recent attempt does not hide an old success" {
+  stack app ok
+  repo ok 1 90
+  run chk
+  [ "$status" -eq 2 ]
+  [[ $output =~ last_run_age=6[0-9]s\ last_ok_age=54[0-9][0-9]s\;\;1800 ]]
+}
+
+@test "a failed fetch without any recorded success is UNKNOWN" {
+  stack app ok
+  repo fetch_failed 1
+  run chk
+  [ "$status" -eq 3 ]
+  [[ $output == *"no successful fetch recorded"* ]]
+  [[ $output != *"last_ok_age"* ]]
+}
+
+@test "a state file from before last_ok counts time as last_ok while the status is ok" {
+  stack app ok
+  repo ok 5
+  run chk
+  [ "$status" -eq 0 ]
+  repo ok 45
+  run chk
+  [ "$status" -eq 2 ]
+}
+
+@test "an invalid or future last_ok is UNKNOWN" {
+  stack app ok
+  jq -n --arg t "$(ago 1)" '{status: "ok", time: $t, last_ok: "yesterday"}' >"$STATE_DIR/state/_repo.json"
+  run chk
+  [ "$status" -eq 3 ]
+  [[ $output == *"last_ok is not a valid time"* ]]
+  jq -n --arg t "$(ago 1)" --arg f "$(date -u -d '10 minutes' +%Y-%m-%dT%H:%M:%SZ)" \
+    '{status: "ok", time: $t, last_ok: $f}' >"$STATE_DIR/state/_repo.json"
+  run chk
+  [ "$status" -eq 3 ]
+  [[ $output == *"last_ok is in the future"* ]]
+}
+
+@test "a pending_since in the future is UNKNOWN, a small clock skew is not" {
+  repo ok
+  stack app ok "{\"pending_since\": \"$(date -u -d '10 minutes' +%Y-%m-%dT%H:%M:%SZ)\"}"
+  run chk
+  [ "$status" -eq 3 ]
+  [[ $output == *"app=pending_since in the future"* ]]
+  stack app ok "{\"pending_since\": \"$(date -u -d '10 seconds' +%Y-%m-%dT%H:%M:%SZ)\"}"
+  run chk
+  [ "$status" -eq 0 ]
 }
