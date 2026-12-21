@@ -185,6 +185,8 @@ break_rsync() {
 if [[ \$* == *--safe-links* ]]; then
   cp "\${@: -2:1}docker-compose.yml" "\${@: -1}docker-compose.yml"
   echo junk >"\${@: -1}partial"
+  # DROP_ENV=1: the half-written state lacks .env, so a restore has to recreate it
+  [[ -z \${DROP_ENV:-} ]] || rm -f "\${@: -1}.env"
   exit 23
 fi
 # BREAK_RESTORE=1: the restore call fails as well
@@ -262,8 +264,8 @@ FAKE
   [ "$status" -ne 0 ]
   [[ $output == *"restoring the previous files failed"* ]]
   [[ $output != *"previous files restored"* ]]
-  # first sync, nothing to restore from
-  rm -rf "$STACK_ROOT/app"
+  # first sync, nothing to restore from; forget the marker of the run above
+  rm -rf "$STACK_ROOT/app" "$STATE_DIR/inflight"
   BREAK_RESTORE=1 run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
   [[ $output == *"restoring the previous files failed"* ]]
@@ -452,4 +454,268 @@ backup_count() {
   [ "$(readlink "$STACK_ROOT/app/docker-compose.yml")" = somewhere-else ]
   [ "$(readlink "$STACK_ROOT/app/.env")" = container.conf/.env ]
   no_sync_logged
+}
+
+# --- ordering of prune, interrupted syncs, ownership -----------------------
+
+# prepare_two_backups: BACKUP_KEEP=2, three successful syncs, so two backups exist.
+# The fourth version is committed and fetched, not synced yet.
+prepare_two_backups() {
+  echo 'BACKUP_KEEP=2' >>"$T/gitmops.conf"
+  prepare v1
+  gmfn sync_stack_files app
+  for v in v2 v3; do
+    add_stack app $v
+    commit_push $v
+    gmfn sync_repo
+    gmfn sync_stack_files app
+  done
+  [ "$(backup_count)" -eq 2 ]
+  add_stack app v4
+  commit_push v4
+  gmfn sync_repo
+}
+
+@test "a link failure after a successful rsync keeps the older backups" {
+  [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
+  prepare_two_backups
+  # the new backup makes three; the link below cannot be replaced
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  ln -s somewhere-else "$STACK_ROOT/app/docker-compose.yml"
+  chmod 555 "$STACK_ROOT/app"
+  run gmfn sync_stack_files app
+  chmod 755 "$STACK_ROOT/app"
+  [ "$status" -ne 0 ]
+  [[ $output == *"cannot replace link"* ]]
+  [ "$(backup_count)" -eq 3 ]
+  # the files themselves were synced and the marker is gone
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v4 ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  # once the link problem is gone the next sync prunes
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  gmfn sync_stack_files app
+  [ "$(backup_count)" -eq 2 ]
+}
+
+@test "a refused .env link also keeps the older backups" {
+  prepare_two_backups
+  rm "$STACK_ROOT/app/.env"
+  echo local >"$STACK_ROOT/app/.env"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [ "$(backup_count)" -eq 3 ]
+}
+
+# A fake rsync that stops the sync call half way, as a kill or a power loss
+# would: new file written, stale file still there, no restore, nothing cleaned up.
+interrupt_rsync() {
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/rsync" <<FAKE
+#!/bin/bash
+if [[ \$* == *--safe-links* ]]; then
+  cp "\${@: -2:1}docker-compose.yml" "\${@: -1}docker-compose.yml"
+  echo junk >"\${@: -1}partial"
+  [[ -z \${DROP_ENV:-} ]] || rm -f "\${@: -1}.env"
+  kill -KILL \$PPID
+  exit 137
+fi
+exec $(command -v rsync) "\$@"
+FAKE
+  chmod +x "$T/fakebin/rsync"
+  export PATH="$T/fakebin:$PATH"
+}
+
+stop_interrupting() {
+  export PATH=${PATH#"$T/fakebin:"}
+  rm -rf "$T/fakebin"
+}
+
+@test "an interrupted sync is detected and the saved files are put back first" {
+  prepare v1
+  gmfn sync_stack_files app
+  gmfn state_write app ok treeone commitone
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  interrupt_rsync
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  # the mix is on disk and the marker names the backup
+  [ -e "$STACK_ROOT/app/container.conf/partial" ]
+  [ -s "$STATE_DIR/inflight/app" ]
+  stop_interrupting
+  # a sync of the same tree notices it, restores, then syncs normally
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [[ $output == *"earlier file sync did not finish"* ]]
+  [[ $output == *"interrupted sync restored"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+  [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  # the backup taken after the recovery is the real previous state, not the mix
+  newest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | tail -n1)
+  [ "$(cat "$newest/container.conf/docker-compose.yml")" = v1 ]
+  [ ! -e "$newest/container.conf/partial" ]
+}
+
+@test "an interrupted sync recovery also applies when the repo changed meanwhile" {
+  prepare v1
+  gmfn sync_stack_files app
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  interrupt_rsync
+  run gmfn sync_stack_files app
+  stop_interrupting
+  echo v3 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v3
+  gmfn sync_repo
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v3 ]
+  [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
+}
+
+@test "an interrupted first sync is recovered to an empty directory" {
+  prepare
+  interrupt_rsync
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [ "$(cat "$STATE_DIR/inflight/app")" = none ]
+  stop_interrupting
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [[ $output == *"interrupted sync restored"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+  [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
+}
+
+@test "when the recovery fails the sync stops and the marker stays" {
+  prepare v1
+  gmfn sync_stack_files app
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  interrupt_rsync
+  run gmfn sync_stack_files app
+  stop_interrupting
+  break_rsync
+  : >"$LOGGER_LOG"
+  BREAK_RESTORE=1 run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"after the interrupted sync failed"* ]]
+  [ -s "$STATE_DIR/inflight/app" ]
+  # nothing was overwritten on top of the unknown state
+  [ -e "$STACK_ROOT/app/container.conf/partial" ]
+  no_sync_logged
+}
+
+@test "a marker pointing to no usable backup refuses the sync" {
+  prepare v1
+  gmfn sync_stack_files app
+  mkdir -p "$STATE_DIR/inflight"
+  echo /etc >"$STATE_DIR/inflight/app"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"no usable backup"* ]]
+  [ -e "$STATE_DIR/inflight/app" ]
+  # a backup without its tree file is not complete either
+  mkdir -p "$STATE_DIR/backups/app/20990101T000000.1/container.conf"
+  echo "$STATE_DIR/backups/app/20990101T000000.1" >"$STATE_DIR/inflight/app"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"no usable backup"* ]]
+}
+
+@test "a symlinked marker or inflight directory is refused" {
+  prepare v1
+  gmfn sync_stack_files app
+  mkdir "$T/elsewhere"
+  # the first sync created a real inflight directory; swap it for a link
+  rm -rf "$STATE_DIR/inflight"
+  ln -s "$T/elsewhere" "$STATE_DIR/inflight"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"inflight is a symlink"* ]]
+  [ -z "$(ls -A "$T/elsewhere")" ]
+  rm "$STATE_DIR/inflight"
+  mkdir "$STATE_DIR/inflight"
+  echo none >"$T/elsewhere/m"
+  ln -s "$T/elsewhere/m" "$STATE_DIR/inflight/app"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"unreadable sync marker"* ]]
+}
+
+@test "a backup cut short before the sync is cleaned up on the next run" {
+  prepare v1
+  gmfn sync_stack_files app
+  mkdir -p "$STATE_DIR/backups/app/20990101T000000.1/container.conf"
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ ! -e "$STATE_DIR/backups/app/20990101T000000.1" ]
+  [ "$(backup_count)" -eq 1 ]
+}
+
+@test "a successful sync leaves no marker" {
+  prepare
+  gmfn sync_stack_files app
+  [ ! -e "$STATE_DIR/inflight/app" ]
+}
+
+@test "the restore keeps the group of the saved files" {
+  g=$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -n1)
+  [ -n "$g" ] || skip "needs a second group"
+  prepare v1
+  gmfn sync_stack_files app
+  chgrp "$g" "$STACK_ROOT/app/container.conf/.env"
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  break_rsync
+  DROP_ENV=1 run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"previous files restored"* ]]
+  [ "$(stat -c %g "$STACK_ROOT/app/container.conf/.env")" = "$g" ]
+}
+
+@test "the recovery after an interrupted sync keeps the group as well" {
+  g=$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -n1)
+  [ -n "$g" ] || skip "needs a second group"
+  prepare v1
+  gmfn sync_stack_files app
+  chgrp "$g" "$STACK_ROOT/app/container.conf/.env"
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  interrupt_rsync
+  DROP_ENV=1 run gmfn sync_stack_files app
+  [ ! -e "$STACK_ROOT/app/container.conf/.env" ]
+  stop_interrupting
+  gmfn sync_stack_files app
+  [ "$(stat -c %g "$STACK_ROOT/app/container.conf/.env")" = "$g" ]
+}
+
+@test "the restore does not strip owner and group" {
+  # as an ordinary user a chown cannot be shown, so look at what is asked of rsync
+  prepare v1
+  gmfn sync_stack_files app
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  break_rsync
+  mv "$T/fakebin/rsync" "$T/fakebin/rsync.real"
+  cat >"$T/fakebin/rsync" <<FAKE
+#!/bin/bash
+printf '%s\n' "\$*" >>"$T/rsync.calls"
+exec "$T/fakebin/rsync.real" "\$@"
+FAKE
+  chmod +x "$T/fakebin/rsync"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [ "$(grep -c -e '--delete' "$T/rsync.calls")" -eq 2 ]
+  [ "$(grep -e '--delete' "$T/rsync.calls" | grep -c -e '--no-owner')" -eq 1 ]
+  [ "$(grep -v -e '--safe-links' "$T/rsync.calls" | grep -c -e '--no-owner\|--no-group')" -eq 0 ]
 }
