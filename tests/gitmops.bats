@@ -347,7 +347,7 @@ FAKE
   PATH="$T/fakebin:$PATH" run gm run
   PATH="$T/fakebin:$PATH" run gm run
   [ -s "$T/fd9.log" ]
-  ! grep -q open "$T/fd9.log"
+  [ "$(grep -c open "$T/fd9.log")" -eq 0 ]
 }
 
 @test "missing stat is reported, since the config check needs it" {
@@ -378,7 +378,8 @@ FAKE
   [[ $output == *"clone of http://***@127.0.0.1:1/stacks.git failed:"* ]]
   grep -q "status=fetch_failed: " "$LOGGER_LOG"
   [[ $output != *s3cretpw* ]]
-  ! grep -q s3cretpw "$LOGGER_LOG"
+  [ -s "$LOGGER_LOG" ]
+  [ "$(grep -c s3cretpw "$LOGGER_LOG")" -eq 0 ]
 }
 
 @test "redaction hides credentials in every URL of a message" {
