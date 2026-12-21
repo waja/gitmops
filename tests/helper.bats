@@ -72,7 +72,7 @@ load test_helper
 @test "teardown only removes one plain directory directly below /tmp/mopstest" {
   # A fake rm records its arguments, so nothing real is at risk.
   try() {
-    env HELPER="$BATS_TEST_DIRNAME/test_helper.bash" VALUE=$1 bash -c '
+    env HELPER="$BATS_TEST_DIRNAME/test_helper.bash" VALUE="$1" bash -c '
       source "$HELPER"
       rm() { echo "rm $*"; }
       T=$VALUE
@@ -95,7 +95,7 @@ load test_helper
   # Like bats, run with errexit. The fake mkdir loses the race: the directory
   # appears, but mkdir reports failure.
   race() {
-    env HELPER="$BATS_TEST_DIRNAME/test_helper.bash" MODE=$1 DIR=$2 bash -c '
+    env HELPER="$BATS_TEST_DIRNAME/test_helper.bash" MODE="$1" DIR="$2" bash -c '
       set -e
       source "$HELPER"
       mkdir() { command mkdir -m "$MODE" "${@: -1}"; return 1; }
