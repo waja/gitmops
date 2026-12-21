@@ -413,7 +413,7 @@ backup_count() {
   no_sync_logged
 }
 
-@test "a link that cannot be removed fails the sync, for dangling and wrong links" {
+@test "a dangling link that cannot be removed fails the sync" {
   [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
   prepare
   gmfn sync_stack_files app
@@ -432,7 +432,14 @@ backup_count() {
   [[ $output == *"RESULT=failed"* ]]
   [ -L "$STACK_ROOT/app/.env" ]
   no_sync_logged
-  # a wrong link that cannot be replaced
+}
+
+@test "a wrong link that cannot be replaced fails the sync" {
+  [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
+  prepare
+  gmfn sync_stack_files app
+  : >"$LOGGER_LOG"
+  # both links were valid; now docker-compose.yml points elsewhere
   rm "$STACK_ROOT/app/docker-compose.yml"
   ln -s somewhere-else "$STACK_ROOT/app/docker-compose.yml"
   chmod 555 "$STACK_ROOT/app"
@@ -441,5 +448,8 @@ backup_count() {
     "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf"
   chmod 755 "$STACK_ROOT/app"
   [[ $output == *"RESULT=failed"* ]]
+  [[ $output == *"cannot replace link $STACK_ROOT/app/docker-compose.yml"* ]]
   [ "$(readlink "$STACK_ROOT/app/docker-compose.yml")" = somewhere-else ]
+  [ "$(readlink "$STACK_ROOT/app/.env")" = container.conf/.env ]
+  no_sync_logged
 }
