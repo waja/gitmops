@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fake docker for the bats tests. Never talks to a Docker daemon.
+#
+# Every call is appended to $DOCKER_LOG as "<stack> <arguments>". The stack comes
+# from the first -f path (<root>/<stack>/container.conf/<file>, relative paths
+# count from the current directory), otherwise from the current directory name.
+#
+# Exit codes are scripted with files in $DOCKER_MOCK_DIR:
+#   <stack>.<subcommand>   one exit code per line, e.g. "1" to make that call fail
+#   <subcommand>           the same for every stack, used if there is no per-stack file
+# Each call consumes the first line; the last line stays and repeats. Without a
+# file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
+# Anything but "docker compose ..." fails with 99 so unexpected calls are loud, and
+# so does a script file with something other than 0-255 in it.
+# Not safe for parallel calls (the scripts are consumed without a lock); gitmops
+# calls docker one command at a time.
+set -euo pipefail
+: "${DOCKER_LOG:?}" "${DOCKER_MOCK_DIR:?}"
+
+all_args="$*"
+stack=""
+sub=""
+if [[ ${1:-} == compose ]]; then
+  shift
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -f)
+        if [[ $# -lt 2 ]]; then
+          echo "docker mock: -f needs a file" >&2
+          echo "${stack:--} $all_args" >>"$DOCKER_LOG"
+          exit 99
+        fi
+        if [[ -z $stack ]]; then
+          # Relative paths count from the current directory, as for the real docker.
+          file=$2
+          [[ $file == /* ]] || file=$PWD/$file
+          file=$(realpath -m -s -- "$file")
+          dir=${file%/*}
+          [[ ${dir##*/} == container.conf ]] && dir=${dir%/*}
+          stack=${dir##*/}
+        fi
+        shift 2
+        ;;
+      -*)
+        # Only -f is used before the subcommand. Guessing at others could hide a wrong call.
+        echo "docker mock: unsupported option $1" >&2
+        echo "${stack:--} $all_args" >>"$DOCKER_LOG"
+        exit 99
+        ;;
+      *)
+        sub=$1
+        break
+        ;;
+    esac
+  done
+  [[ -n $stack ]] || stack=${PWD##*/}
+fi
+
+echo "${stack:--} $all_args" >>"$DOCKER_LOG"
+
+if [[ -z $sub ]]; then
+  echo "docker mock: unsupported call" >&2
+  exit 99
+fi
+
+script="$DOCKER_MOCK_DIR/$stack.$sub"
+[[ -f $script ]] || script="$DOCKER_MOCK_DIR/$sub"
+code=0
+if [[ -f $script ]]; then
+  mapfile -t lines <"$script"
+  code=${lines[0]-}
+  # At most three digits, forced to decimal: "08" and "010" are not octal here.
+  if [[ ! $code =~ ^[0-9]{1,3}$ ]] || ((10#$code > 255)); then
+    echo "docker mock: bad exit code ${code@Q} in $script" >&2
+    exit 99
+  fi
+  code=$((10#$code))
+  if ((${#lines[@]} > 1)); then
+    printf '%s\n' "${lines[@]:1}" >"$script"
+  fi
+fi
+
+if [[ $sub == ps && -f $DOCKER_MOCK_DIR/$stack.ps.out ]]; then
+  cat "$DOCKER_MOCK_DIR/$stack.ps.out"
+fi
+if ((code != 0)); then
+  echo "docker mock: $stack $sub failed ($code)" >&2
+fi
+exit "$code"

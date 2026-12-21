@@ -7,6 +7,10 @@ setup() {
   export T
   export PATH="$BATS_TEST_DIRNAME/mocks:$PATH"
   export LOGGER_LOG="$T/journal.log"
+  export DOCKER_LOG="$T/docker.log"
+  export DOCKER_MOCK_DIR="$T/docker-mock"
+  mkdir -p "$DOCKER_MOCK_DIR"
+  : >"$DOCKER_LOG"
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.org
   export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.org
   ORIGIN="$T/origin.git"
@@ -56,4 +60,14 @@ host_has() {
 # Listing of everything under $T except the journal mock, for before/after checks.
 snapshot() {
   find "$T" -path "$LOGGER_LOG" -prune -o -printf '%p %s %T@\n' | sort
+}
+
+# docker_script STACK SUBCOMMAND CODE...: script the exit codes of the fake docker.
+# STACK "*" applies to every stack. Each call consumes one code, the last repeats.
+docker_script() {
+  local stack=$1 sub=$2 name
+  shift 2
+  name=$sub
+  [[ $stack == '*' ]] || name=$stack.$sub
+  printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/$name"
 }
