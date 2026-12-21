@@ -7,7 +7,9 @@
 mopstest_root() {
   local root=$1 st owner mode
   if [[ ! -e $root && ! -L $root ]]; then
-    mkdir -m 700 "$root"
+    # Another test process may create it first: that is fine, but the checks
+    # below still run on whatever is there.
+    mkdir -m 700 "$root" 2>/dev/null || true
   fi
   if [[ -L $root || ! -d $root ]]; then
     echo "$root must be a real directory, not a symlink" >&2
@@ -26,6 +28,9 @@ mopstest_root() {
 }
 
 setup() {
+  # A T from the caller's environment must never reach teardown's rm -rf, not
+  # even if the check below fails.
+  unset T
   mopstest_root /tmp/mopstest
   T=$(mktemp -d -p /tmp/mopstest)
   export T
@@ -52,7 +57,10 @@ CONF
 }
 
 teardown() {
-  rm -rf "$T"
+  # Only remove what this setup allocated.
+  if [[ -n ${T:-} && $T == /tmp/mopstest/* ]]; then
+    rm -rf -- "$T"
+  fi
 }
 
 gm() {

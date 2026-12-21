@@ -54,3 +54,45 @@ load test_helper
   [ "$status" -ne 0 ]
   [[ $output == *"owned by uid 0"* ]]
 }
+
+@test "an inherited T is not deleted when the test root check fails" {
+  mkdir "$T/victim"
+  echo keep >"$T/victim/file"
+  run env VICTIM="$T/victim" HELPER="$BATS_TEST_DIRNAME/test_helper.bash" bash -c '
+    set -e
+    source "$HELPER"
+    mopstest_root() { return 1; }
+    export T=$VICTIM
+    trap teardown EXIT
+    setup'
+  [ "$status" -ne 0 ]
+  [ "$(cat "$T/victim/file")" = keep ]
+}
+
+@test "teardown only removes directories below /tmp/mopstest" {
+  run env HELPER="$BATS_TEST_DIRNAME/test_helper.bash" bash -c '
+    source "$HELPER"
+    d=$(mktemp -d)
+    T=$d
+    teardown
+    [ -d "$d" ]; r=$?
+    rmdir "$d"; exit $r'
+  [ "$status" -eq 0 ]
+}
+
+@test "a test root created by someone else in the meantime is still checked" {
+  # Like bats, run with errexit. The fake mkdir loses the race: the directory
+  # appears, but mkdir reports failure.
+  race() {
+    env HELPER="$BATS_TEST_DIRNAME/test_helper.bash" MODE=$1 DIR=$2 bash -c '
+      set -e
+      source "$HELPER"
+      mkdir() { command mkdir -m "$MODE" "${@: -1}"; return 1; }
+      mopstest_root "$DIR"'
+  }
+  run race 700 "$T/raced"
+  [ "$status" -eq 0 ]
+  run race 777 "$T/raced2"
+  [ "$status" -ne 0 ]
+  [[ $output == *"writable by group or others"* ]]
+}
