@@ -491,6 +491,20 @@ prepare_two_backups() {
   # the files themselves were synced and the marker is gone
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v4 ]
   [ ! -e "$STATE_DIR/inflight/app" ]
+  # the previous files are in the backup of this run
+  newest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | tail -n1)
+  [ "$(cat "$newest/container.conf/docker-compose.yml")" = v3 ]
+  # the next run restores nothing and fails again while the link is wrong
+  chmod 555 "$STACK_ROOT/app"
+  run gmfn sync_stack_files app
+  chmod 755 "$STACK_ROOT/app"
+  [ "$status" -ne 0 ]
+  [[ $output == *"cannot replace link"* ]]
+  [[ $output != *"did not finish"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v4 ]
+  # nothing is pruned, so the v3 backup is still there
+  [ "$(cat "$newest/container.conf/docker-compose.yml")" = v3 ]
+  [ "$(backup_count)" -eq 4 ]
   # once the link problem is gone the next sync prunes
   rm "$STACK_ROOT/app/docker-compose.yml"
   gmfn sync_stack_files app

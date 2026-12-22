@@ -340,6 +340,9 @@ recover_interrupted_sync() {
 # Only that directory is written: data/, secrets.env and everything else in the
 # stack directory stay untouched. The previous files are saved first and put
 # back if the copy fails half way.
+# A failing link does not undo the copy: the new files stay, complete, without a
+# marker, and the previous ones are in the newest backup. The caller must not
+# deploy after any error from here.
 sync_stack_files() {
   local stack=$1 stack_dir stack_real tree tmp listing backup_root backup="" old_tree restore_src marker d rc=0
   # rsync --delete runs below: never trust the caller with the name or the root.
