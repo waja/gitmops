@@ -945,3 +945,76 @@ add_gitlink() {
   [[ $output == *"RESULT=failed"* ]]
   [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = KEY=value ]
 }
+
+# --- odd paths and a failing listing ----------------------------------------
+
+@test "a STATE_DIR symlink is detected with a trailing /. or /./ as well" {
+  prepare
+  mkdir -p "$T/elsewhere"
+  for suffix in /. /./ //. /././; do
+    rm -rf "$STATE_DIR"
+    ln -s "$T/elsewhere" "$STATE_DIR"
+    sed -i "s|^STATE_DIR=.*|STATE_DIR=\"$STATE_DIR$suffix\"|" "$T/gitmops.conf"
+    run gmfn sync_stack_files app
+    [ "$status" -ne 0 ]
+    [[ $output == *"symlink"* ]]
+    [ -z "$(ls -A "$T/elsewhere")" ]
+  done
+}
+
+@test "pruning with a newline in the path deletes only old backups" {
+  echo 'BACKUP_KEEP=1' >>"$T/gitmops.conf"
+  d="$T/p"$'\n'"q"
+  mkdir -p "$T/p" "$d/20240101T000000.1" "$d/20240101T000000.2" "$d/20240101T000000.3"
+  echo precious >"$T/p/file"
+  mkdir -p "$T/q/20240101T000000.1"
+  gmfn prune_backups "$d"
+  [ ! -e "$d/20240101T000000.1" ]
+  [ ! -e "$d/20240101T000000.2" ]
+  [ -d "$d/20240101T000000.3" ]
+  [ "$(cat "$T/p/file")" = precious ]
+  [ -d "$T/q/20240101T000000.1" ]
+}
+
+@test "pruning leaves directories alone that are not backups" {
+  echo 'BACKUP_KEEP=1' >>"$T/gitmops.conf"
+  mkdir -p "$T/b/20240101T000000.1" "$T/b/20240101T000000.2" "$T/b/notes"
+  gmfn prune_backups "$T/b"
+  [ ! -e "$T/b/20240101T000000.1" ]
+  [ -d "$T/b/20240101T000000.2" ]
+  [ -d "$T/b/notes" ]
+}
+
+@test "a listing that fails half way does not pass as a complete export" {
+  prepare
+  gmfn sync_stack_files app
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  # real ls-tree output, then a failure
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/git" <<FAKE
+#!/bin/bash
+$(command -v git) "\$@" || exit \$?
+if [[ \$* == *ls-tree* ]]; then exit 1; fi
+FAKE
+  chmod +x "$T/fakebin/git"
+  : >"$LOGGER_LOG"
+  PATH="$T/fakebin:$PATH" run sync_in_if
+  [[ $output == *"RESULT=failed"* ]]
+  [[ $output == *"cannot export"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = KEY=value ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  no_sync_logged
+}
+
+@test "a container.conf holding only a file named newline is backed up" {
+  prepare
+  mkdir -p "$STACK_ROOT/app/container.conf"
+  : >"$STACK_ROOT/app/container.conf/"$'\n'
+  gmfn sync_stack_files app
+  [ "$(backup_count)" -eq 1 ]
+  b=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1)
+  [ "$(find "$b/container.conf" -mindepth 1 -printf x)" = x ]
+}

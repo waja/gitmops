@@ -92,8 +92,12 @@ load_config() {
   elif [[ $CONFIG_EXPLICIT -eq 1 ]]; then
     die "config file not found: $CONFIG_FILE"
   fi
-  # A trailing slash would make "[[ -L $STATE_DIR ]]" follow a symlink.
-  while [[ $STATE_DIR == */ && $STATE_DIR != / ]]; do STATE_DIR=${STATE_DIR%/}; done
+  # A trailing slash or "/." would make "[[ -L $STATE_DIR ]]" follow a symlink.
+  while [[ $STATE_DIR != / && ($STATE_DIR == */ || $STATE_DIR == */.) ]]; do
+    STATE_DIR=${STATE_DIR%/}
+    [[ $STATE_DIR != */. ]] || STATE_DIR=${STATE_DIR%/.}
+    [[ -n $STATE_DIR ]] || STATE_DIR=/
+  done
   : "${HOST_NAME:=$(hostname -s)}"
   : "${REPO_DIR:=$STATE_DIR/repo}"
   # At most 6 digits: a longer number could wrap around in Bash arithmetic.
@@ -230,11 +234,16 @@ repo_stacks() {
 
 # Keep the newest BACKUP_KEEP backups of a stack, delete the rest.
 prune_backups() {
-  local dir=$1 b listing
+  local dir=$1 b
   local -a all=()
-  # Explicit checks: errexit is off when the sync is called from "if" or "||".
-  listing=$(find "$dir" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort) || return 1
-  mapfile -t all <<<"$listing"
+  # A glob, not a listing split at newlines: a path with a newline in it stays
+  # one path. Only the timestamp-named directories we create are candidates;
+  # their names sort oldest first.
+  local LC_COLLATE=C
+  for b in "$dir"/*; do
+    [[ -d $b && ! -L $b && ${b##*/} =~ ^[0-9T.]+$ ]] || continue
+    all+=("$b")
+  done
   while ((${#all[@]} > BACKUP_KEEP)); do
     b=${all[0]}
     if ! rm -rf -- "$b"; then
@@ -345,7 +354,12 @@ recover_interrupted_sync() {
 # directory of files and symlinks (a gitlink would arrive as an empty directory
 # and rsync --delete would then empty the host).
 export_container_conf() {
-  local treeish=$1 dest=$2 rec meta path mode oid found=0 target
+  local treeish=$1 dest=$2 rec meta path mode oid found=0 target list=$2/.list
+  # Into a file first: a failing ls-tree must not pass as a complete listing
+  # (process substitution would drop its exit status). The file sits in $dest
+  # next to container.conf/, nothing is exported there, and the caller removes
+  # $dest as a whole.
+  g ls-tree -r -z "$treeish" -- container.conf >"$list" || return 3
   while IFS= read -r -d '' rec; do
     meta=${rec%%$'\t'*}
     path=${rec#*$'\t'}
@@ -373,7 +387,7 @@ export_container_conf() {
         ;;
       *) return 2 ;;
     esac
-  done < <(g ls-tree -r -z "$treeish" -- container.conf)
+  done <"$list"
   ((found == 1)) || return 1
   [[ -d $dest/container.conf && ! -L $dest/container.conf ]] || return 3
 }
@@ -435,8 +449,9 @@ sync_stack_files() {
     return 1
   fi
   mkdir -p "$stack_dir/container.conf"
-  # An unreadable directory must not pass as an empty one: no backup would be made.
-  if ! listing=$(ls -A "$stack_dir/container.conf") || ! stack_real=$(realpath -- "$stack_dir"); then
+  # An unreadable directory must not pass as an empty one: no backup would be
+  # made. "x" is printed for the first entry whatever its name, even "\n".
+  if ! listing=$(find "$stack_dir/container.conf" -mindepth 1 -maxdepth 1 -printf x -quit) || ! stack_real=$(realpath -- "$stack_dir"); then
     rm -rf -- "${tmp:?}"
     echo "gitmops: cannot read $stack_dir/container.conf, not syncing stack $stack" >&2
     return 1
