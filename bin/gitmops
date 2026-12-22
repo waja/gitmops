@@ -336,6 +336,48 @@ recover_interrupted_sync() {
   echo "gitmops: stack $stack: files of the interrupted sync restored" >&2
 }
 
+# Write the committed files of container.conf from TREEISH into DEST, straight
+# from the blobs. Not "git archive" (a committed export-ignore would drop files
+# that rsync --delete then removes from the host) and not checkout-index
+# (attributes such as ident or eol would change the content, and a committed
+# file could collide with a temporary index). Nothing is written outside DEST.
+# Returns 1 for a missing container.conf, 2 for anything that is not a plain
+# directory of files and symlinks (a gitlink would arrive as an empty directory
+# and rsync --delete would then empty the host).
+export_container_conf() {
+  local treeish=$1 dest=$2 rec meta path mode oid found=0 target
+  while IFS= read -r -d '' rec; do
+    meta=${rec%%$'\t'*}
+    path=${rec#*$'\t'}
+    read -r mode _ oid <<<"$meta"
+    found=1
+    if [[ $path == container.conf ]]; then
+      # The top entry itself: a directory is never listed with -r, so this is a
+      # file, a symlink or a gitlink.
+      return 2
+    fi
+    if [[ $path != container.conf/* || /$path/ == */../* || /$path/ == */./* ]]; then
+      return 2
+    fi
+    case $mode in
+      100644 | 100755)
+        mkdir -p -- "$dest/${path%/*}" || return 3
+        g cat-file blob "$oid" >"$dest/$path" || return 3
+        if [[ $mode == 100755 ]]; then chmod 0755 -- "$dest/$path" || return 3; else chmod 0644 -- "$dest/$path" || return 3; fi
+        ;;
+      120000)
+        mkdir -p -- "$dest/${path%/*}" || return 3
+        # Keep trailing newlines of the link target: add a sentinel character.
+        target=$(g cat-file blob "$oid" && printf x) || return 3
+        ln -s -- "${target%x}" "$dest/$path" || return 3
+        ;;
+      *) return 2 ;;
+    esac
+  done < <(g ls-tree -r -z "$treeish" -- container.conf)
+  ((found == 1)) || return 1
+  [[ -d $dest/container.conf && ! -L $dest/container.conf ]] || return 3
+}
+
 # Copy the repo's container.conf of a stack into STACK_ROOT/<stack>/container.conf.
 # Only that directory is written: data/, secrets.env and everything else in the
 # stack directory stay untouched. The previous files are saved first and put
@@ -376,27 +418,20 @@ sync_stack_files() {
     recover_interrupted_sync "$stack" "$stack_dir" "$marker" || return 1
   fi
   tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
-  tmp=$(mktemp -d "$STATE_DIR/tmp.XXXXXX")
-  # Export the committed tree, not the working copy: through a temporary index
-  # and with $tmp as work tree. Not "git archive", because a committed
-  # export-ignore would drop files there and rsync --delete would then remove
-  # them from the host.
-  if ! GIT_INDEX_FILE=$tmp/.index g read-tree "HEAD:hosts/$HOST_NAME/$stack" ||
-    ! GIT_INDEX_FILE=$tmp/.index g --git-dir=.git --work-tree="$tmp" checkout-index -a; then
-    rm -rf -- "${tmp:?}"
-    echo "gitmops: cannot export the files of stack $stack from the repo" >&2
+  if ! tmp=$(mktemp -d "$STATE_DIR/tmp.XXXXXX"); then
+    echo "gitmops: cannot create a temporary directory in $STATE_DIR, not syncing stack $stack" >&2
     return 1
   fi
-  if [[ ! -e $tmp/container.conf && ! -L $tmp/container.conf ]]; then
+  # Export the committed blobs of container.conf, not the working copy.
+  rc=0
+  export_container_conf "HEAD:hosts/$HOST_NAME/$stack" "$tmp" || rc=$?
+  if ((rc != 0)); then
     rm -rf -- "${tmp:?}"
-    echo "gitmops: stack $stack has no container.conf in the repo" >&2
-    return 1
-  fi
-  # A committed symlink would be followed by rsync (trailing slash) before
-  # --safe-links can filter anything.
-  if [[ -L $tmp/container.conf || ! -d $tmp/container.conf ]]; then
-    rm -rf -- "${tmp:?}"
-    echo "gitmops: container.conf of stack $stack is not a plain directory in the repo" >&2
+    case $rc in
+      1) echo "gitmops: stack $stack has no container.conf in the repo" >&2 ;;
+      2) echo "gitmops: container.conf of stack $stack is not a plain directory of files and links in the repo" >&2 ;;
+      *) echo "gitmops: cannot export the files of stack $stack from the repo" >&2 ;;
+    esac
     return 1
   fi
   mkdir -p "$stack_dir/container.conf"

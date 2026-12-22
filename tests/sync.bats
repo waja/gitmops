@@ -846,3 +846,102 @@ prepare_interrupted() {
   gmfn sync_stack_files app
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
 }
+
+# --- export straight from the blobs ----------------------------------------
+
+@test "a failing mktemp fails the sync inside an if instead of ending the caller" {
+  prepare
+  mkdir -p "$T/fakebin"
+  printf '#!/bin/bash\nexit 1\n' >"$T/fakebin/mktemp"
+  chmod +x "$T/fakebin/mktemp"
+  PATH="$T/fakebin:$PATH" run sync_in_if
+  [[ $output == *"cannot create a temporary directory"* ]]
+  [[ $output == *"RESULT=failed"* ]]
+  [ ! -e "$STACK_ROOT/app/container.conf" ]
+}
+
+@test "a relative STATE_DIR works" {
+  prepare
+  cp "$T/gitmops.conf" "$T/rel.conf"
+  sed -i "s#^STATE_DIR=.*#STATE_DIR=\"state\"#" "$T/rel.conf"
+  [ -d "$T/state/repo" ]
+  run bash -c 'cd "$1" && source "$2" && CONFIG_FILE=$3 && load_config && sync_stack_files app' _ \
+    "$T" "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/rel.conf"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+}
+
+@test "a committed .index in the stack directory does not get in the way" {
+  prepare
+  echo whatever >"$WORK/hosts/host01/app/.index"
+  echo v2 >"$WORK/hosts/host01/app/container.conf/.index"
+  commit_push ".index files"
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/container.conf/.index")" = v2 ]
+}
+
+@test "attribute conversions do not change the synced content" {
+  prepare
+  printf '%s\n' 'ident.yml ident' 'crlf.yml text eol=crlf' \
+    >"$WORK/hosts/host01/app/container.conf/.gitattributes"
+  printf 'id: $Id$\n' >"$WORK/hosts/host01/app/container.conf/ident.yml"
+  printf 'a\nb\n' >"$WORK/hosts/host01/app/container.conf/crlf.yml"
+  commit_push "conversions"
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/container.conf/ident.yml")" = 'id: $Id$' ]
+  # eol=crlf would turn 4 bytes into 6
+  [ "$(wc -c <"$STACK_ROOT/app/container.conf/crlf.yml")" -eq 4 ]
+}
+
+@test "executable bits, nested directories and links inside the tree are kept" {
+  prepare
+  mkdir -p "$WORK/hosts/host01/app/container.conf/sub/deep"
+  printf '#!/bin/sh\n' >"$WORK/hosts/host01/app/container.conf/run.sh"
+  chmod 755 "$WORK/hosts/host01/app/container.conf/run.sh"
+  echo x >"$WORK/hosts/host01/app/container.conf/sub/deep/f"
+  ln -s sub/deep/f "$WORK/hosts/host01/app/container.conf/inner-link"
+  commit_push "tree"
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ -x "$STACK_ROOT/app/container.conf/run.sh" ]
+  [ ! -x "$STACK_ROOT/app/container.conf/docker-compose.yml" ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/sub/deep/f")" = x ]
+  [ "$(readlink "$STACK_ROOT/app/container.conf/inner-link")" = sub/deep/f ]
+}
+
+# gitlink SHA: record a submodule-like entry (mode 160000) without any submodule
+add_gitlink() {
+  git -C "$WORK" update-index --add --cacheinfo "160000,$(git -C "$WORK" rev-parse HEAD),$1"
+  git -C "$WORK" commit -qm "gitlink $1"
+  git -C "$WORK" push -q origin HEAD:main
+}
+
+@test "a gitlink as container.conf is refused and the deployed files stay" {
+  prepare
+  gmfn sync_stack_files app
+  git -C "$WORK" rm -rq --cached hosts/host01/app/container.conf
+  rm -rf "$WORK/hosts/host01/app/container.conf"
+  add_gitlink hosts/host01/app/container.conf
+  gmfn sync_repo
+  : >"$LOGGER_LOG"
+  run sync_in_if
+  [[ $output == *"not a plain directory"* ]]
+  [[ $output == *"RESULT=failed"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+  [ -L "$STACK_ROOT/app/docker-compose.yml" ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  no_sync_logged
+}
+
+@test "a gitlink inside container.conf is refused as well" {
+  prepare
+  gmfn sync_stack_files app
+  add_gitlink hosts/host01/app/container.conf/vendor
+  gmfn sync_repo
+  run sync_in_if
+  [[ $output == *"not a plain directory"* ]]
+  [[ $output == *"RESULT=failed"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = KEY=value ]
+}
