@@ -595,8 +595,7 @@ stop_interrupting() {
   interrupt_rsync
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
-  [ "$(cat "$STATE_DIR/inflight/app")" = "none
-$(realpath "$STACK_ROOT/app")" ]
+  [ "$(tr '\0' '|' <"$STATE_DIR/inflight/app")" = "none|$(realpath "$STACK_ROOT/app")|" ]
   stop_interrupting
   run gmfn sync_stack_files app
   [ "$status" -eq 0 ]
@@ -629,14 +628,14 @@ $(realpath "$STACK_ROOT/app")" ]
   prepare v1
   gmfn sync_stack_files app
   mkdir -p "$STATE_DIR/inflight"
-  printf '%s\n' /etc "$(realpath "$STACK_ROOT/app")" >"$STATE_DIR/inflight/app"
+  printf '%s\0' /etc "$(realpath "$STACK_ROOT/app")" >"$STATE_DIR/inflight/app"
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
   [[ $output == *"no usable backup"* ]]
   [ -e "$STATE_DIR/inflight/app" ]
   # a backup without its tree file is not complete either
   mkdir -p "$STATE_DIR/backups/app/20990101T000000.1/container.conf"
-  printf '%s\n' "$STATE_DIR/backups/app/20990101T000000.1" "$(realpath "$STACK_ROOT/app")" \
+  printf '%s\0' "$STATE_DIR/backups/app/20990101T000000.1" "$(realpath "$STACK_ROOT/app")" \
     >"$STATE_DIR/inflight/app"
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
@@ -1017,4 +1016,46 @@ FAKE
   [ "$(backup_count)" -eq 1 ]
   b=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1)
   [ "$(find "$b/container.conf" -mindepth 1 -printf x)" = x ]
+}
+
+@test "a link whose target only differs by a trailing newline is replaced" {
+  prepare v1
+  gmfn sync_stack_files app
+  rm "$STACK_ROOT/app/.env"
+  ln -s $'container.conf/.env\n' "$STACK_ROOT/app/.env"
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$STACK_ROOT/app/.env")" = container.conf/.env ]
+  [ "$(cat "$STACK_ROOT/app/.env")" = KEY=value ]
+  # and such a link is not taken for our own dangling one
+  rm "$WORK/hosts/host01/app/container.conf/.env"
+  commit_push "drop env"
+  gmfn sync_repo
+  rm "$STACK_ROOT/app/.env"
+  ln -s $'container.conf/.env\n' "$STACK_ROOT/app/.env"
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [ -L "$STACK_ROOT/app/.env" ]
+  # readlink adds its own newline after the target
+  got=$(readlink "$STACK_ROOT/app/.env" && echo x)
+  [ "$got" = $'container.conf/.env\n\nx' ]
+}
+
+@test "an interrupted sync is recovered when STATE_DIR contains a newline" {
+  STATE_DIR="$T/state"$'\n'"dir"
+  printf 'STATE_DIR=%q\n' "$STATE_DIR" >>"$T/gitmops.conf"
+  prepare v1
+  gmfn sync_stack_files app
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  interrupt_rsync
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  stop_interrupting
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [[ $output == *"interrupted sync restored"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
 }

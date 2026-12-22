@@ -254,13 +254,22 @@ prune_backups() {
   done
 }
 
+# link_is PATH TARGET: PATH is a symlink with exactly this target. The sentinel
+# keeps a trailing newline in the target, which $(...) would strip.
+link_is() {
+  local got
+  [[ -L $1 ]] || return 1
+  got=$(readlink -- "$1" && printf x) || return 1
+  [[ $got == "$2"$'\n'x ]]
+}
+
 # Make stack_dir/NAME a relative link to container.conf/NAME. A wrong link is
 # replaced; a real file or directory is never overwritten.
 ensure_link() {
   local stack_dir=$1 name=$2 target=container.conf/$2
   if [[ ! -e $stack_dir/container.conf/$name ]]; then
     # The file left the repo: drop our own now dangling link, leave anything else.
-    if [[ -L $stack_dir/$name && $(readlink "$stack_dir/$name") == "$target" ]]; then
+    if link_is "$stack_dir/$name" "$target"; then
       if ! rm -f -- "${stack_dir:?}/$name"; then
         echo "gitmops: cannot remove dangling link $stack_dir/$name" >&2
         return 1
@@ -270,7 +279,7 @@ ensure_link() {
     return 0
   fi
   if [[ -L $stack_dir/$name ]]; then
-    [[ $(readlink "$stack_dir/$name") == "$target" ]] && return 0
+    link_is "$stack_dir/$name" "$target" && return 0
     if ! rm -f -- "${stack_dir:?}/$name"; then
       echo "gitmops: cannot replace link $stack_dir/$name" >&2
       return 1
@@ -295,7 +304,7 @@ write_marker() {
   shift
   (umask 077 && mkdir -p "${marker%/*}") || return 1
   new=$(mktemp "${marker%/*}/.new.XXXXXX") || return 1
-  if ! { printf '%s\n' "$@" >"$new" && mv -fT -- "$new" "$marker"; }; then
+  if ! { printf '%s\0' "$@" >"$new" && mv -fT -- "$new" "$marker"; }; then
     rm -f -- "$new"
     return 1
   fi
@@ -306,17 +315,19 @@ write_marker() {
 # it is still there, an earlier run was killed or lost power half way and
 # container.conf may be a mix of old and new files. Put the saved files back
 # before anything else; if that is not possible, refuse to continue.
-# Line 1 of the marker is the backup (or "none"), line 2 the resolved stack
-# directory it belongs to.
+# The marker holds two NUL-terminated fields (paths may contain newlines): the
+# backup (or "none") and the resolved stack directory it belongs to.
 recover_interrupted_sync() {
-  local stack=$1 stack_dir=$2 marker=$3 content saved dest="" src="" tmp=""
+  local stack=$1 stack_dir=$2 marker=$3 saved="" dest="" src="" tmp=""
   echo "gitmops: stack $stack: an earlier file sync did not finish, restoring the saved files first" >&2
-  if [[ -L $marker || ! -f $marker ]] || ! content=$(<"$marker"); then
+  if [[ -L $marker || ! -f $marker ]]; then
     echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
     return 1
   fi
-  saved=${content%%$'\n'*}
-  [[ $content != *$'\n'* ]] || dest=${content#*$'\n'}
+  if ! { IFS= read -r -d '' saved && IFS= read -r -d '' dest; } <"$marker"; then
+    echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
+    return 1
+  fi
   # STACK_ROOT may be a symlink. If it points elsewhere now, a restore would
   # delete files that were never part of the interrupted sync.
   if [[ $dest != "$(realpath -m -- "$stack_dir")" ]]; then
