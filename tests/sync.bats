@@ -581,7 +581,8 @@ stop_interrupting() {
   interrupt_rsync
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
-  [ "$(cat "$STATE_DIR/inflight/app")" = none ]
+  [ "$(cat "$STATE_DIR/inflight/app")" = "none
+$(realpath "$STACK_ROOT/app")" ]
   stop_interrupting
   run gmfn sync_stack_files app
   [ "$status" -eq 0 ]
@@ -614,14 +615,15 @@ stop_interrupting() {
   prepare v1
   gmfn sync_stack_files app
   mkdir -p "$STATE_DIR/inflight"
-  echo /etc >"$STATE_DIR/inflight/app"
+  printf '%s\n' /etc "$(realpath "$STACK_ROOT/app")" >"$STATE_DIR/inflight/app"
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
   [[ $output == *"no usable backup"* ]]
   [ -e "$STATE_DIR/inflight/app" ]
   # a backup without its tree file is not complete either
   mkdir -p "$STATE_DIR/backups/app/20990101T000000.1/container.conf"
-  echo "$STATE_DIR/backups/app/20990101T000000.1" >"$STATE_DIR/inflight/app"
+  printf '%s\n' "$STATE_DIR/backups/app/20990101T000000.1" "$(realpath "$STACK_ROOT/app")" \
+    >"$STATE_DIR/inflight/app"
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
   [[ $output == *"no usable backup"* ]]
@@ -718,4 +720,115 @@ FAKE
   [ "$(grep -c -e '--delete' "$T/rsync.calls")" -eq 2 ]
   [ "$(grep -e '--delete' "$T/rsync.calls" | grep -c -e '--no-owner')" -eq 1 ]
   [ "$(grep -v -e '--safe-links' "$T/rsync.calls" | grep -c -e '--no-owner\|--no-group')" -eq 0 ]
+}
+
+# --- findings of the second full review -------------------------------------
+
+# sync_in_if: errexit is off inside the function when it is called like this
+sync_in_if() {
+  bash -c 'source "$1"; CONFIG_FILE=$2; load_config
+    if sync_stack_files app; then echo RESULT=ok; else echo RESULT=failed; fi' _ \
+    "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf"
+}
+
+@test "an old backup that cannot be removed fails the sync" {
+  [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
+  prepare_two_backups
+  : >"$LOGGER_LOG"
+  oldest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | head -n1)
+  chmod 500 "$oldest/container.conf"
+  run sync_in_if
+  chmod 700 "$oldest/container.conf"
+  [[ $output == *"cannot remove old backup $oldest"* ]]
+  [[ $output == *"RESULT=failed"* ]]
+  no_sync_logged
+}
+
+@test "archive attributes in the repo do not drop or change files" {
+  prepare
+  gmfn sync_stack_files app
+  printf '%s\n' 'docker-compose.yml export-ignore' '.env export-subst' \
+    >"$WORK/hosts/host01/app/container.conf/.gitattributes"
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  echo 'KEY=$Format:%H$' >"$WORK/hosts/host01/app/container.conf/.env"
+  commit_push "archive attributes"
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = 'KEY=$Format:%H$' ]
+  [ -L "$STACK_ROOT/app/docker-compose.yml" ]
+}
+
+@test "a container.conf that cannot be listed stops the sync before any write" {
+  [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
+  prepare
+  mkdir -p "$STACK_ROOT/app/container.conf"
+  echo deployed >"$STACK_ROOT/app/container.conf/docker-compose.yml"
+  chmod 300 "$STACK_ROOT/app/container.conf"
+  run sync_in_if
+  chmod 755 "$STACK_ROOT/app/container.conf"
+  [[ $output == *"cannot read $STACK_ROOT/app/container.conf"* ]]
+  [[ $output == *"RESULT=failed"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = deployed ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+}
+
+# prepare_interrupted: v1 deployed, the sync of v2 killed half way, marker present
+prepare_interrupted() {
+  prepare v1
+  gmfn sync_stack_files app
+  echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
+  commit_push v2
+  gmfn sync_repo
+  interrupt_rsync
+  run gmfn sync_stack_files app
+  stop_interrupting
+  [ -s "$STATE_DIR/inflight/app" ]
+}
+
+@test "the recovery does not read through symlinked backup parents" {
+  prepare_interrupted
+  for parent in backups backups/app; do
+    mv "$STATE_DIR/$parent" "$T/moved"
+    ln -s "$T/moved" "$STATE_DIR/$parent"
+    run gmfn sync_stack_files app
+    [ "$status" -ne 0 ]
+    [[ $output == *"is a symlink, refusing to sync"* ]]
+    # nothing restored, marker kept
+    [ -e "$STACK_ROOT/app/container.conf/partial" ]
+    [ -s "$STATE_DIR/inflight/app" ]
+    rm "$STATE_DIR/$parent"
+    mv "$T/moved" "$STATE_DIR/$parent"
+  done
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+}
+
+@test "the marker is not written through a planted symlink" {
+  prepare
+  mkdir -p "$STACK_ROOT/app" "$STATE_DIR/inflight"
+  echo SECRET=1 >"$STACK_ROOT/app/secrets.env"
+  ln -s "$STACK_ROOT/app/secrets.env" "$STATE_DIR/inflight/app.new"
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/secrets.env")" = SECRET=1 ]
+  # no temporary file stays behind
+  [ "$(ls -A "$STATE_DIR/inflight")" = app.new ]
+}
+
+@test "the recovery refuses a STACK_ROOT that points elsewhere now" {
+  mv "$STACK_ROOT" "$T/disk1"
+  ln -s "$T/disk1" "$STACK_ROOT"
+  prepare_interrupted
+  mkdir -p "$T/disk2/app/container.conf"
+  echo other >"$T/disk2/app/container.conf/local.yml"
+  ln -sfn "$T/disk2" "$STACK_ROOT"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"belongs to"*"disk1/app"* ]]
+  [ "$(ls -A "$T/disk2/app/container.conf")" = local.yml ]
+  [ -s "$STATE_DIR/inflight/app" ]
+  # back on the original disk the recovery works
+  ln -sfn "$T/disk1" "$STACK_ROOT"
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
 }

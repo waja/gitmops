@@ -232,11 +232,15 @@ repo_stacks() {
 prune_backups() {
   local dir=$1 b listing
   local -a all=()
-  listing=$(find "$dir" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort)
+  # Explicit checks: errexit is off when the sync is called from "if" or "||".
+  listing=$(find "$dir" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort) || return 1
   mapfile -t all <<<"$listing"
   while ((${#all[@]} > BACKUP_KEEP)); do
     b=${all[0]}
-    rm -rf -- "$b"
+    if ! rm -rf -- "$b"; then
+      echo "gitmops: cannot remove old backup $b" >&2
+      return 1
+    fi
     all=("${all[@]:1}")
   done
 }
@@ -275,16 +279,39 @@ restore_files() {
   rsync -a --checksum --delete "$1/" "$2/"
 }
 
+# write_marker MARKER LINE...: mktemp creates a new file, so a symlink planted
+# under a predictable name is never written through.
+write_marker() {
+  local marker=$1 new
+  shift
+  (umask 077 && mkdir -p "${marker%/*}") || return 1
+  new=$(mktemp "${marker%/*}/.new.XXXXXX") || return 1
+  if ! { printf '%s\n' "$@" >"$new" && mv -fT -- "$new" "$marker"; }; then
+    rm -f -- "$new"
+    return 1
+  fi
+}
+
 # A marker in STATE_DIR/inflight/<stack> exists from the moment the files are
 # about to be overwritten until they are known to be complete or restored. If
 # it is still there, an earlier run was killed or lost power half way and
 # container.conf may be a mix of old and new files. Put the saved files back
 # before anything else; if that is not possible, refuse to continue.
+# Line 1 of the marker is the backup (or "none"), line 2 the resolved stack
+# directory it belongs to.
 recover_interrupted_sync() {
-  local stack=$1 stack_dir=$2 marker=$3 saved src="" tmp=""
+  local stack=$1 stack_dir=$2 marker=$3 content saved dest="" src="" tmp=""
   echo "gitmops: stack $stack: an earlier file sync did not finish, restoring the saved files first" >&2
-  if [[ -L $marker || ! -f $marker ]] || ! saved=$(<"$marker"); then
+  if [[ -L $marker || ! -f $marker ]] || ! content=$(<"$marker"); then
     echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
+    return 1
+  fi
+  saved=${content%%$'\n'*}
+  [[ $content != *$'\n'* ]] || dest=${content#*$'\n'}
+  # STACK_ROOT may be a symlink. If it points elsewhere now, a restore would
+  # delete files that were never part of the interrupted sync.
+  if [[ $dest != "$(realpath -m -- "$stack_dir")" ]]; then
+    echo "gitmops: sync marker $marker belongs to ${dest@Q}, not to the current $stack_dir, not touching stack $stack" >&2
     return 1
   fi
   if [[ $saved == none ]]; then
@@ -314,7 +341,7 @@ recover_interrupted_sync() {
 # stack directory stay untouched. The previous files are saved first and put
 # back if the copy fails half way.
 sync_stack_files() {
-  local stack=$1 stack_dir tree tmp backup_root backup="" old_tree restore_src marker d rc=0
+  local stack=$1 stack_dir stack_real tree tmp listing backup_root backup="" old_tree restore_src marker d rc=0
   # rsync --delete runs below: never trust the caller with the name or the root.
   [[ $stack =~ $STACK_NAME_RE ]] || die "refusing to sync invalid stack name ${stack@Q}"
   [[ -n $STACK_ROOT && $STACK_ROOT == /* ]] || die "STACK_ROOT must be an absolute path"
@@ -335,15 +362,29 @@ sync_stack_files() {
     echo "gitmops: $STATE_DIR/inflight is a symlink, refusing to sync" >&2
     return 1
   fi
+  # Before the recovery, which reads from the backups.
+  backup_root=$STATE_DIR/backups/$stack
+  if [[ -L $STATE_DIR/backups || -L $backup_root ]]; then
+    echo "gitmops: $STATE_DIR/backups or $backup_root is a symlink, refusing to sync" >&2
+    return 1
+  fi
   mkdir -p "$STATE_DIR"
   if [[ -e $marker || -L $marker ]]; then
     recover_interrupted_sync "$stack" "$stack_dir" "$marker" || return 1
   fi
   tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
   tmp=$(mktemp -d "$STATE_DIR/tmp.XXXXXX")
-  # Export the committed tree, not the working copy.
-  if ! g archive --format=tar "HEAD:hosts/$HOST_NAME/$stack" container.conf |
-    tar -x --no-same-owner -C "$tmp"; then
+  # Export the committed tree, not the working copy: through a temporary index
+  # and with $tmp as work tree. Not "git archive", because a committed
+  # export-ignore would drop files there and rsync --delete would then remove
+  # them from the host.
+  if ! GIT_INDEX_FILE=$tmp/.index g read-tree "HEAD:hosts/$HOST_NAME/$stack" ||
+    ! GIT_INDEX_FILE=$tmp/.index g --git-dir=.git --work-tree="$tmp" checkout-index -a; then
+    rm -rf -- "${tmp:?}"
+    echo "gitmops: cannot export the files of stack $stack from the repo" >&2
+    return 1
+  fi
+  if [[ ! -e $tmp/container.conf && ! -L $tmp/container.conf ]]; then
     rm -rf -- "${tmp:?}"
     echo "gitmops: stack $stack has no container.conf in the repo" >&2
     return 1
@@ -356,13 +397,13 @@ sync_stack_files() {
     return 1
   fi
   mkdir -p "$stack_dir/container.conf"
-  if [[ -n $(ls -A "$stack_dir/container.conf") ]]; then
-    backup_root=$STATE_DIR/backups/$stack
-    if [[ -L $STATE_DIR/backups || -L $backup_root ]]; then
-      rm -rf -- "${tmp:?}"
-      echo "gitmops: $STATE_DIR/backups or $backup_root is a symlink, refusing to back up" >&2
-      return 1
-    fi
+  # An unreadable directory must not pass as an empty one: no backup would be made.
+  if ! listing=$(ls -A "$stack_dir/container.conf") || ! stack_real=$(realpath -- "$stack_dir"); then
+    rm -rf -- "${tmp:?}"
+    echo "gitmops: cannot read $stack_dir/container.conf, not syncing stack $stack" >&2
+    return 1
+  fi
+  if [[ -n $listing ]]; then
     # A backup without its tree file was cut short before anything was synced.
     for d in "$backup_root"/*; do
       [[ -d $d && ! -L $d && ${d##*/} =~ ^[0-9T.]+$ && ! -e $d/tree ]] || continue
@@ -385,15 +426,14 @@ sync_stack_files() {
     fi
   fi
   # From here on container.conf may be half written until the marker is removed.
-  if ! (umask 077 && mkdir -p "$STATE_DIR/inflight" &&
-    printf '%s\n' "${backup:-none}" >"$marker.new" && mv -f -- "$marker.new" "$marker"); then
-    rm -rf -- "${tmp:?}" "${marker:?}.new"
+  if ! write_marker "$marker" "${backup:-none}" "$stack_real"; then
+    rm -rf -- "${tmp:?}"
     [[ -z $backup ]] || rm -rf -- "${backup:?}"
     echo "gitmops: cannot write the sync marker $marker, not syncing stack $stack" >&2
     return 1
   fi
-  # --checksum: git archive stamps every file with the commit time, so size and
-  # mtime alone could make rsync skip a changed file.
+  # --checksum: the export has fresh mtimes, so size and mtime alone say nothing
+  # about whether a file changed.
   rsync -a --checksum --no-owner --no-group --delete --safe-links \
     "$tmp/container.conf/" "$stack_dir/container.conf/" || rc=1
   if ((rc != 0)); then
@@ -425,7 +465,9 @@ sync_stack_files() {
   ensure_link "$stack_dir" .env || return 1
   ensure_link "$stack_dir" docker-compose.yml || return 1
   # Last step: only a fully successful sync may delete older backups.
-  [[ -z $backup ]] || prune_backups "$backup_root"
+  if [[ -n $backup ]]; then
+    prune_backups "$backup_root" || return 1
+  fi
   log "stack=$stack files synced tree=${tree:0:7}"
 }
 

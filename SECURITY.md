@@ -46,10 +46,12 @@ can mount host paths, publish ports and run privileged containers. Therefore:
 - Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
 - File sync writes with `rsync --delete`, so it refuses a symlinked
-  `STATE_DIR`, `STATE_DIR/backups/<stack>`, stack directory or `container.conf`.
+  `STATE_DIR`, `STATE_DIR/backups`, `STATE_DIR/backups/<stack>`, stack
+  directory or `container.conf`.
   `STACK_ROOT` itself may be a symlink (for example `/srv/docker` pointing to
   another disk). That is a deliberate choice: it is set in the root-owned
   config, which is trusted code anyway, and everything below it is checked.
+  If it changes while an interrupted sync is pending, nothing is restored.
 
 ## What counts as a vulnerability
 
