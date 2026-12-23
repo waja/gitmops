@@ -34,8 +34,12 @@ paths such as `./data` start there. The project always gets the name of the stac
 without dots. A `name:` in the Compose files or `COMPOSE_PROJECT_NAME` is ignored,
 and two stacks whose names differ only in dots are refused. So is a deployment if
 the host has containers, running or stopped, that were started from the stack's
-directory under another project name, or from another directory under the
-stack's project name: take those down by hand once.
+directory under another project name, or from another (or no recorded)
+directory under the stack's project name: take those down by hand once. This
+relies on the labels Compose puts on containers. It cannot see a project with the
+same name and directory but other Compose files, containers without a project
+label, or containers of the stack started with another `--project-directory` and
+project name.
 Everything in `container.conf/` on the host that is not in the repository is
 deleted by a deployment. Keep secrets in `secrets.env` next to it.
 

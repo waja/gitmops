@@ -101,6 +101,8 @@ load_config() {
   done
   : "${HOST_NAME:=$(hostname -s)}"
   : "${REPO_DIR:=$STATE_DIR/repo}"
+  # foreign_project reads one container per line, with this path in it.
+  [[ $STACK_ROOT != *$'\n'* ]] || die "STACK_ROOT must not contain a newline"
   # At most 6 digits: a longer number could wrap around in Bash arithmetic.
   [[ $BACKUP_KEEP =~ ^[1-9][0-9]{0,5}$ ]] || die "BACKUP_KEEP must be a positive integer up to 999999"
   [[ $WAIT_TIMEOUT =~ ^[1-9][0-9]{0,5}$ ]] || die "WAIT_TIMEOUT must be a positive integer up to 999999"
@@ -162,8 +164,7 @@ harden_backups() {
 # Put a finished temp file in place. mktemp makes it 0600; state files carry no
 # secrets and are read by the monitoring user, so they are 0644.
 state_commit() {
-  chmod 0644 "$1"
-  mv -f "$1" "$2"
+  chmod 0644 "$1" && mv -f "$1" "$2"
 }
 
 # Write a fresh state file: stack status tree commit
@@ -190,26 +191,31 @@ state_set_status() {
 # The deploy attempt failed: stack status [failed_tree]. tree and commit keep the
 # last good deployment. With failed_tree the stack was already being restarted:
 # that tree is not tried again. An older failed_tree stays without it.
+# Explicit checks: errexit is off when it is called from "if" or "||".
 state_set_failure() {
   local f tmp
   f=$(state_file "$1")
-  tmp=$(mktemp "$f.XXXXXX")
+  tmp=$(mktemp "$f.XXXXXX") || return 1
   jq --arg s "$2" --arg ft "${3:-}" --arg t "$(now)" '
     (if .status == $s and $ft == "" then . else .time = $t end)
     | .status = $s
     | (if $ft == "" then . else .failed_tree = $ft end)
-    | del(.pending_since, .ack)' "$f" >"$tmp"
+    | del(.pending_since, .ack)' "$f" >"$tmp" || {
+    rm -f -- "$tmp"
+    return 1
+  }
   state_commit "$tmp" "$f"
 }
 
 # The stack is about to be taken down. The field stays until a deployment has
 # succeeded (state_write), whatever happens in between: only then the stack is
 # known to run again. The markers in inflight/ cannot tell, they are about files.
+# An older failed_tree goes: it says nothing about the attempt that starts here.
 state_set_restarting() {
   local f tmp
   f=$(state_file "$1")
   tmp=$(mktemp "$f.XXXXXX")
-  jq --arg t "$(now)" '.restarting_since //= $t' "$f" >"$tmp"
+  jq --arg t "$(now)" '.restarting_since //= $t | del(.failed_tree)' "$f" >"$tmp"
   state_commit "$tmp" "$f"
 }
 
@@ -529,6 +535,10 @@ restore_interrupted_files() {
   # marker goes, so that a kill in between is repaired by the next sync.
   ensure_link "$stack_dir" .env || rc=2
   ensure_link "$stack_dir" docker-compose.yml || rc=2
+  # Without the marker only the status tells of a wrong link.
+  if ((rc == 2)) && [[ $(state_get "$stack" status) == ok ]]; then
+    state_set_failure "$stack" sync_failed || return 1
+  fi
   rm -f -- "$marker" || return 1
   # The saved files are live again, so this copy is redundant: repeated failures
   # must not pile up backups. If it cannot be removed the restore still counts.
@@ -809,16 +819,21 @@ dc() {
 # run under another one ("adopt" does not look). Then "down" would miss the
 # running containers, or hit those of another directory. Fails if docker does.
 foreign_project() {
-  local name dir out project wd
+  local name dir out line project wd
   name=$(project_name "$1")
   dir=$(realpath -m -- "$(stack_dir "$1")") || return 1
   out=$(docker ps -a --filter label=com.docker.compose.project \
     --format '{{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.project.working_dir"}}' \
     </dev/null 2>/dev/null 9>&-) || return 1
-  # A project name has no spaces, a path may.
-  while read -r project wd; do
-    # No directory recorded: nothing to compare.
-    [[ -n $wd ]] || continue
+  # A project name has no spaces, a path may, even at its end.
+  while IFS= read -r line; do
+    project=${line%% *} wd=${line#* }
+    if [[ -z $wd ]]; then
+      # Nothing to compare. "down" would hit it if the name is ours.
+      [[ $project == "$name" ]] || continue
+      echo "compose project $name on this host has containers without a recorded directory; if they belong to this stack, take them down once with: docker compose -p $name down"
+      return 0
+    fi
     wd=$(realpath -m -- "$wd") || return 1
     if [[ $wd == "$dir" || $wd == "$dir/container.conf" ]]; then
       [[ $project != "$name" ]] || continue
@@ -872,7 +887,8 @@ fail_stack() {
 # Deploy the repo's version of a stack. Every failure of the stack itself ends in
 # its state and in "failures", not in the exit code. Call it plainly, not from "if"
 # or "||": that would turn errexit off for the state writes. The caller holds the
-# run lock.
+# run lock. A failure is recorded before the files are put back: that removes the
+# marker, and a kill in between would leave no trace of the attempt.
 deploy_stack() {
   local stack=$1 tree commit out other
   tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
@@ -893,13 +909,13 @@ deploy_stack() {
   fi
   if ! dc "$stack" config -q >/dev/null 2>&1; then
     out=$(config_error "$stack")
-    revert_stack_files "$stack" || true
     fail_stack "$stack" invalid "$commit" "nothing restarted: $out"
+    revert_stack_files "$stack" || true
     return 0
   fi
   if ! out=$(dc "$stack" pull --quiet 2>&1); then
-    revert_stack_files "$stack" || true
     fail_stack "$stack" pull_failed "$commit" "nothing restarted: $(last_lines "$out")"
+    revert_stack_files "$stack" || true
     return 0
   fi
   # Right before "down", and after the pull has shown that docker answers.
@@ -907,8 +923,8 @@ deploy_stack() {
     out="cannot list the containers on this host"
   fi
   if [[ -n $out ]]; then
-    revert_stack_files "$stack" || true
     fail_stack "$stack" invalid "$commit" "nothing restarted: $out"
+    revert_stack_files "$stack" || true
     return 0
   fi
   # From here on the stack is touched. The marker stays after a failure, so the
@@ -1139,7 +1155,7 @@ cmd_status() {
 
 # Record the repo's current state as deployed for stacks that exist locally.
 cmd_adopt() {
-  local s tree commit listing
+  local s tree commit listing st skipped=0
   acquire_lock || die "another gitmops run is active"
   sync_repo || exit 1
   commit=$(g rev-parse HEAD)
@@ -1150,8 +1166,20 @@ cmd_adopt() {
       # Its files may be half written: recording them as deployed would hide that.
       log "warning: stack=$s not adopted, its last file sync was not confirmed"
       echo "gitmops: skipped $s, its last file sync was not confirmed; check $(stack_dir "$s")/container.conf, then remove $STATE_DIR/inflight/$s and adopt again" >&2
+      skipped=$((skipped + 1))
+      continue
+    fi
+    st=$(state_get "$s" status)
+    tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
+    if [[ -n $(state_get "$s" restarting_since) ]] &&
+      ! [[ ($st == failed || $st == rolled_back) && $(state_get "$s" failed_tree) == "$tree" ]]; then
+      # Down since an earlier attempt, and a later one has removed the marker: ok
+      # would hide that nothing runs. "run" deploys it. Not so the tree that
+      # failed: there adopt is how to say that it was repaired by hand.
+      log "warning: stack=$s not adopted, it was taken down and not started again"
+      echo "gitmops: skipped $s, it was taken down and not started again; 'gitmops run' deploys it, unless this very tree failed before" >&2
+      skipped=$((skipped + 1))
     elif [[ -d $(stack_dir "$s") ]]; then
-      tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
       state_write "$s" ok "$tree" "$commit"
       log "stack=$s adopted tree=${tree:0:7} commit=${commit:0:7}"
       echo "adopted $s"
@@ -1160,7 +1188,11 @@ cmd_adopt() {
       echo "skipped $s (not present in $STACK_ROOT)"
     fi
   done <<<"$listing"
-  run_completed
+  # A stack left out for safety still has a problem, so last_ok stays. One that is
+  # not on the host yet has none, "run" installs it.
+  if ((skipped == 0)); then
+    run_completed
+  fi
 }
 
 main() {

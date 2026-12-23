@@ -41,6 +41,10 @@ host paths, publish ports and run privileged containers. Therefore:
   gitmops runs as root, including via `sudo` or the systemd unit, only files
   owned by root are accepted, also with `-c`. The user who called `sudo` is not
   trusted (`SUDO_USER` is ignored).
+- The stack directories below `STACK_ROOT` and their `container.conf/` must be
+  writable only by trusted users. Compose runs as root and reads the files there,
+  so whoever can change them can execute commands as root, just like with the
+  branch. gitmops does not check these permissions.
 - Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
 - `STATE_DIR` is `0711` and `state/` is `0755` with `0644` JSON files, so a

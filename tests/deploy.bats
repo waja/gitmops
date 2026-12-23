@@ -23,6 +23,11 @@ deployed() {
   : >"$DOCKER_LOG"
 }
 
+last_ok_long_ago() {
+  jq '.last_ok = "2026-01-01T00:00:00Z"' "$STATE_DIR/state/_repo.json" >"$T/r.json"
+  mv "$T/r.json" "$STATE_DIR/state/_repo.json"
+}
+
 # change STACK CONTENT
 change() {
   add_stack "$1" "$2"
@@ -214,6 +219,64 @@ HOOK
   [ "$(live app)" = v2 ]
 }
 
+@test "containers with the stack's project name but no recorded directory are not taken down" {
+  deployed app
+  change app v2
+  echo "app " >"$DOCKER_MOCK_DIR/-.ps.out"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack app: invalid: nothing restarted: compose project app on this host has containers without a recorded directory"* ]]
+  [ "$(calls)" = "app:config app:pull" ]
+  [ "$(live app)" = v1 ]
+}
+
+@test "a project directory that differs only by a space at the end is another one" {
+  deployed app
+  change app v2
+  echo "app $STACK_ROOT/app " >"$DOCKER_MOCK_DIR/-.ps.out"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"compose project app on this host belongs to $STACK_ROOT/app "* ]]
+  [ "$(calls)" = "app:config app:pull" ]
+  [ "$(field app status)" = invalid ]
+}
+
+# A "gitmops run" that is killed right after it has removed the marker of app
+killed_after_the_marker() {
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/rm" <<EOF
+#!/usr/bin/env bash
+$(command -v rm) "\$@"
+[[ \${!#} != "$STATE_DIR/inflight/app" ]] || pkill -9 -f "$T/gitmops.conf"
+EOF
+  chmod +x "$T/fakebin/rm"
+  PATH="$T/fakebin:$PATH" run gm run
+  rm "$T/fakebin/rm"
+  [ "$status" -eq 137 ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+}
+
+@test "a run killed while it puts the files back has already recorded the failure" {
+  deployed app
+  change app v2
+  docker_script app pull 1
+  killed_after_the_marker
+  [ "$(field app status)" = pull_failed ]
+}
+
+@test "a link that could not be put back is not forgotten when the run is killed" {
+  deployed app
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  echo mine >"$STACK_ROOT/app/docker-compose.yml"
+  change app v2
+  killed_after_the_marker
+  [ "$(field app status)" = sync_failed ]
+  change app v1
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(field app status)" = sync_failed ]
+}
+
 @test "a stack adopted while it runs under another project name is not deployed next to it" {
   add_stack app v1
   commit_push v1
@@ -256,8 +319,8 @@ HOOK
   deployed app
   change app v2
   ln -s "$STACK_ROOT" "$T/link"
-  # also through a link, or without a recorded directory
-  printf '%s\n' "app $T/link/app" "app $STACK_ROOT/app/container.conf" "app " \
+  # also through a link; one of another project without a recorded directory
+  printf '%s\n' "app $T/link/app" "app $STACK_ROOT/app/container.conf" "db " \
     >"$DOCKER_MOCK_DIR/-.ps.out"
   gm run
   [ "$(calls)" = "app:config app:pull app:down app:up" ]
@@ -489,6 +552,76 @@ HOOK
   [ "$(field app restarting_since)" = none ]
 }
 
+@test "adopt does not forget a stack that was taken down and not started again" {
+  deployed app db
+  change app v2
+  killed_between_down_and_up
+  change app v1
+  docker_script app pull 1 0
+  run gm run
+  [ "$(field app status)" = pull_failed ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  last_ok_long_ago
+  run gm adopt
+  [[ $output == *"skipped app, it was taken down and not started again"* ]]
+  [[ $output == *"adopted db"* ]]
+  [ "$(field app status)" = pull_failed ]
+  [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(field app status)" = ok ]
+}
+
+@test "adopt does not forget a stopped stack that was an orphan in between" {
+  deployed app db
+  change app v2
+  killed_between_down_and_up
+  change app v1
+  docker_script app pull 1 0
+  run gm run
+  [ "$(field app status)" = pull_failed ]
+  git -C "$WORK" rm -rq hosts/host01/app hosts/host01/db
+  commit_push "remove both"
+  gm run
+  [ "$(field app status)" = orphan ]
+  [ "$(field db status)" = orphan ]
+  git -C "$WORK" revert --no-edit HEAD >/dev/null
+  git -C "$WORK" push -q origin HEAD:main
+  last_ok_long_ago
+  run gm adopt
+  [[ $output == *"skipped app, it was taken down and not started again"* ]]
+  [ "$(field app status)" = orphan ]
+  [ "$(field app restarting_since)" != none ]
+  [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
+  # an orphan that was not being restarted can be adopted
+  [[ $output == *"adopted db"* ]]
+  [ "$(field db status)" = ok ]
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(field app status)" = ok ]
+}
+
+@test "a killed deployment is made up for after a foreign project was in the way" {
+  deployed app
+  change app v2
+  killed_between_down_and_up
+  change app v1
+  echo "old $STACK_ROOT/app" >"$DOCKER_MOCK_DIR/-.ps.out"
+  : >"$DOCKER_LOG"
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(calls)" = "app:config app:pull" ]
+  [ "$(field app status)" = invalid ]
+  [ "$(field app restarting_since)" != none ]
+  : >"$DOCKER_MOCK_DIR/-.ps.out"
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(field app status)" = ok ]
+}
+
 @test "a stack killed in its first deployment and removed from the repo becomes an orphan" {
   add_stack app
   commit_push init
@@ -539,8 +672,7 @@ HOOK
 
 @test "one failing stack does not stop the others, but the run is not a successful one" {
   deployed app db
-  jq '.last_ok = "2026-01-01T00:00:00Z"' "$STATE_DIR/state/_repo.json" >"$T/r.json"
-  mv "$T/r.json" "$STATE_DIR/state/_repo.json"
+  last_ok_long_ago
   add_stack app v2
   change db v2
   docker_script app up 1
@@ -607,17 +739,109 @@ FAKE
   [ "$(field _repo last_ok)" = "$before" ]
 }
 
+@test "a failure that cannot be recorded leaves the old state and the marker" {
+  deployed app
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  echo mine >"$STACK_ROOT/app/docker-compose.yml"
+  change app v2
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/jq" <<EOF
+#!/usr/bin/env bash
+[[ " \$* " != *" sync_failed "* ]] || { printf '{"sta'; exit 2; }
+exec $(command -v jq) "\$@"
+EOF
+  chmod +x "$T/fakebin/jq"
+  PATH="$T/fakebin:$PATH" run gm run
+  [ "$status" -ne 0 ]
+  [ "$(field app status)" = ok ]
+  [ -e "$STATE_DIR/inflight/app" ]
+  run gm run
+  [ "$(field app status)" = sync_failed ]
+}
+
+@test "a run that cannot write the state stops before down" {
+  deployed app db
+  change app v2
+  change db v2
+  last_ok_long_ago
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/jq" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" != *".restarting_since //="* ]] || exit 2
+exec $(command -v jq) "\$@"
+EOF
+  chmod +x "$T/fakebin/jq"
+  : >"$DOCKER_LOG"
+  PATH="$T/fakebin:$PATH" run gm run
+  [ "$status" -ne 0 ]
+  [ "$(calls)" = "app:config app:pull" ]
+  [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
+  gm run
+  [ "$(field app status)" = ok ]
+  [ "$(field db status)" = ok ]
+  [ "$(live app)$(live db)" = v2v2 ]
+}
+
+@test "an older failure does not count for a stack that was taken down again" {
+  deployed app
+  change app v2
+  docker_script app up 1
+  run gm run
+  rm "$DOCKER_MOCK_DIR"/app.up*
+  change app v3
+  killed_between_down_and_up
+  # back on the tree that failed first: its failure says nothing about v3's "down"
+  change app v2
+  rm "$STATE_DIR/inflight/app"
+  run gm adopt
+  [[ $output == *"skipped app, it was taken down and not started again"* ]]
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(field app status)" = ok ]
+  [ "$(live app)" = v2 ]
+}
+
+@test "adopt does not forget a stopped stack when the recovery was killed too" {
+  # the last recorded status is ok, or failed with another tree than the repo's
+  for up in 0 1; do
+    rm -rf "${STATE_DIR:?}" "${STACK_ROOT:?}"
+    deployed app
+    change app "v2.$up"
+    if [ "$up" = 0 ]; then
+      killed_between_down_and_up
+    else
+      docker_script app up 1
+      run gm run
+      rm "$DOCKER_MOCK_DIR"/app.up*
+    fi
+    change app "v3.$up"
+    killed_after_the_marker
+    run gm adopt
+    [[ $output == *"skipped app, it was taken down and not started again"* ]]
+    [ "$(field app restarting_since)" != none ]
+    : >"$DOCKER_LOG"
+    gm run
+    [ "$(calls)" = "app:config app:pull app:down app:up" ]
+    [ "$(field app status)" = ok ]
+  done
+}
+
 @test "adopt skips a failed stack until its marker is removed" {
   deployed app
   change app v2
   docker_script app up 1
   run gm run
   change db v1
+  last_ok_long_ago
   gm adopt >/dev/null
   [ "$(field app status)" = failed ]
+  [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
   rm "$STATE_DIR/inflight/app"
+  # db is in the repo but not on the host: that is no problem to report
   gm adopt >/dev/null
   [ "$(field app status)" = ok ]
+  [ "$(field _repo last_ok)" != "2026-01-01T00:00:00Z" ]
   [ "$(field app failed_tree)" = none ]
   : >"$DOCKER_LOG"
   gm run
@@ -644,6 +868,17 @@ FAKE
   [[ $output == *"app.one: would not deploy (new), stack appone has the same compose project name"* ]]
   [[ $output == *"appone: would not deploy (new), stack app.one has the same compose project name"* ]]
   [[ $output == *"db: unchanged"* ]]
+}
+
+@test "a STACK_ROOT with a newline is refused" {
+  # the output of "docker ps" has one container per line
+  deployed app
+  change app v2
+  printf 'STACK_ROOT="%s"\n' "$T/a"$'\n'"b" >>"$T/gitmops.conf"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"STACK_ROOT must not contain a newline"* ]]
+  [ -z "$(calls)" ]
 }
 
 @test "a bad WAIT_TIMEOUT is refused" {
