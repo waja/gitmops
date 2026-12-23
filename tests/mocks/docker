@@ -11,10 +11,14 @@
 #   <subcommand>           the same for every stack, used if there is no per-stack file
 # Each call consumes the first line; the last line stays and repeats. Without a
 # file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
-# Anything but "docker compose ..." fails with 99 so unexpected calls are loud, and
+# "docker ps" (without compose) counts as stack "-", subcommand "ps": -.ps, -.ps.out.
+# Anything else but "docker compose ..." fails with 99 so unexpected calls are loud, and
 # so does a script file with something other than 0-255 in it.
 # Not safe for parallel calls (the scripts are consumed without a lock); gitmops
 # calls docker one command at a time.
+# <stack>.<subcommand>.err, if it exists, is printed to stderr by a failing call.
+# An executable $DOCKER_MOCK_DIR/hook runs first on every call, as
+# "hook <stack> <subcommand>", so that tests can look at the host in between.
 set -euo pipefail
 : "${DOCKER_LOG:?}" "${DOCKER_MOCK_DIR:?}"
 
@@ -42,8 +46,17 @@ if [[ ${1:-} == compose ]]; then
         fi
         shift 2
         ;;
+      --project-directory | -p | --env-file)
+        # The stack still comes from -f; wrong values show in the log.
+        if [[ $# -lt 2 ]]; then
+          echo "docker mock: $1 needs a value" >&2
+          echo "${stack:--} $all_args" >>"$DOCKER_LOG"
+          exit 99
+        fi
+        shift 2
+        ;;
       -*)
-        # Only -f is used before the subcommand. Guessing at others could hide a wrong call.
+        # Only these are used before the subcommand. Guessing at others could hide a wrong call.
         echo "docker mock: unsupported option $1" >&2
         echo "${stack:--} $all_args" >>"$DOCKER_LOG"
         exit 99
@@ -55,6 +68,9 @@ if [[ ${1:-} == compose ]]; then
     esac
   done
   [[ -n $stack ]] || stack=${PWD##*/}
+elif [[ ${1:-} == ps ]]; then
+  stack=-
+  sub="ps"
 fi
 
 echo "${stack:--} $all_args" >>"$DOCKER_LOG"
@@ -62,6 +78,10 @@ echo "${stack:--} $all_args" >>"$DOCKER_LOG"
 if [[ -z $sub ]]; then
   echo "docker mock: unsupported call" >&2
   exit 99
+fi
+
+if [[ -x $DOCKER_MOCK_DIR/hook ]]; then
+  "$DOCKER_MOCK_DIR/hook" "$stack" "$sub"
 fi
 
 script="$DOCKER_MOCK_DIR/$stack.$sub"
@@ -85,6 +105,9 @@ if [[ $sub == ps && -f $DOCKER_MOCK_DIR/$stack.ps.out ]]; then
   cat "$DOCKER_MOCK_DIR/$stack.ps.out"
 fi
 if ((code != 0)); then
+  if [[ -f $DOCKER_MOCK_DIR/$stack.$sub.err ]]; then
+    cat "$DOCKER_MOCK_DIR/$stack.$sub.err" >&2
+  fi
   echo "docker mock: $stack $sub failed ($code)" >&2
 fi
 exit "$code"

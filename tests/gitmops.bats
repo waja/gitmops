@@ -68,8 +68,7 @@ load test_helper
   gm adopt
   add_stack app v2
   commit_push "change app"
-  run gm run
-  [ "$status" -eq 1 ]
+  git -C "$STATE_DIR/repo" pull -q
   run gm dry-run
   [[ $output == *"app: would deploy (changed)"* ]]
   [[ $output == *"db: unchanged"* ]]
@@ -219,8 +218,7 @@ load test_helper
   gm run
   add_stack app v2
   commit_push "bring app back changed"
-  run gm run
-  [ "$status" -eq 1 ]
+  git -C "$STATE_DIR/repo" pull -q
   run gm dry-run
   [[ $output == *"app: would deploy (changed)"* ]]
 }
@@ -263,8 +261,7 @@ FAKE
   add_stack .hidden
   add_stack ok-1.2_x
   commit_push init
-  run gm run
-  [ "$status" -ne 0 ]
+  gm adopt
   run gm dry-run
   [[ $output == *"app: would deploy (new)"* ]]
   [[ $output == *"ok-1.2_x: would deploy (new)"* ]]

@@ -72,10 +72,11 @@ gm() {
   "$BATS_TEST_DIRNAME/../bin/gitmops" -c "$T/gitmops.conf" "$@"
 }
 
-# add_stack NAME [CONTENT]: write a stack into the working copy of the stacks repo
+# add_stack NAME [CONTENT]: write a stack (with an empty production.yml) into the working copy of the stacks repo
 add_stack() {
   mkdir -p "$WORK/hosts/host01/$1/container.conf"
   printf '%s\n' "${2:-v1}" >"$WORK/hosts/host01/$1/container.conf/docker-compose.yml"
+  : >"$WORK/hosts/host01/$1/container.conf/production.yml"
 }
 
 # commit_push MESSAGE: commit everything in the working copy and push to origin

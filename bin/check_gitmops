@@ -103,7 +103,7 @@ fi
 repo_fields=$(jq -r '[.status // "", .time // "", .last_ok // ""] | join("|")' "$repo" 2>/dev/null) ||
   unknown "$repo is not valid JSON"
 IFS='|' read -r repo_status repo_time repo_last_ok <<<"$repo_fields"
-# time is the last attempt, last_ok the last run that got to its end. Status ok
+# time is the last attempt, last_ok the last successful run. Status ok
 # only means that the fetch worked, so time never stands in for last_ok.
 run_age=$(age_of "$repo_time")
 [[ -n $run_age ]] || unknown "$repo has no valid time"
@@ -153,7 +153,7 @@ for f in "$dir"/*.json; do
         level=crit
       fi
       ;;
-    invalid | pull_failed | skipped) level=crit ;;
+    invalid | pull_failed | sync_failed | skipped) level=crit ;;
     held | orphan) level=warn ;;
     *) level=unknown ;;
   esac

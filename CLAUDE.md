@@ -81,7 +81,8 @@ Ablauf pro Lauf:
 4. Reihenfolge: Stacks laufen sequentiell. Zuerst die Prioritätsstacks aus `STACK_ORDER_FIRST` (Default: `traefik watchtower`, in dieser Reihenfolge), danach alle übrigen alphabetisch. Das gilt für Neuinstallation und Updates gleichermaßen. Grund: Traefik legt das externe Netzwerk an, das die anderen Stacks nutzen. Endet ein Prioritätsstack nach Rollback weiterhin mit `failed`, werden die übrigen Stacks in diesem Lauf nicht angefasst und mit Status `skipped` markiert (CRIT bleibt am Prioritätsstack). Fehlt ein Prioritätsstack im Host-Verzeichnis, wird er übersprungen, das ist kein Fehler.
 5. Deploy eines geänderten Stacks:
    - Dateien nach `/srv/docker/<stack>/container.conf/` synchronisieren (`rsync` nur dieses Verzeichnis, `data/` und `secrets.env` bleiben unberührt) und die Symlinks `.env` und `docker-compose.yml` sicherstellen.
-   - Alle `docker compose`-Aufrufe verwenden beide Dateien: `docker compose -f container.conf/docker-compose.yml -f container.conf/production.yml`.
+   - Alle `docker compose`-Aufrufe verwenden beide Dateien und den Stack-Ordner als Projektverzeichnis: `docker compose --project-directory /srv/docker/<stack> -p <stack ohne Punkte> -f container.conf/docker-compose.yml -f container.conf/production.yml`. Ohne `--project-directory` läge `./data` in `container.conf/`. `-p` legt den Projektnamen fest, damit kein `name:` und kein `COMPOSE_PROJECT_NAME` einen anderen Stack trifft.
+   - Fehlt `production.yml` im Repo: kein Neustart, Status `invalid`, mit dem Vorschlag, eine leere Datei zu committen.
    - `docker compose config -q` als Validierung. Bei Fehler: kein Neustart, Status `invalid`.
    - `docker compose pull`. Bei Fehler: kein Neustart, Status `pull_failed`.
    - `docker compose down` (ohne `-v`), danach `docker compose up -d --wait --wait-timeout <N>`. Bei Stacks mit Opt-in für die Datenkopie liegt die Kopie von `data/` zwischen `down` und `up` (siehe unten).
