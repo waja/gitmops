@@ -94,16 +94,17 @@ the stale-run check, so neither failed fetches nor aborted runs look fresh.
 Before a stack's `container.conf` is overwritten, it is copied to
 `backups/<stack>/<time>/container.conf`, with the deployed tree hash in `tree`
 beside it. A backup whose `tree` file is missing or empty is incomplete and is
-removed by the next sync. The marker `inflight/<stack>` names that backup until
+removed by the next sync; deleting a backup starts with that file. The marker `inflight/<stack>` names that backup until
 the attempt has ended:
 
 - **Confirmed** (the deployment succeeded and its state is written): the marker
   goes, and older backups are pruned to `BACKUP_KEEP`.
 - **Reverted** (the sync failed, or the attempt ended before a restart): the
-  saved files are put back, marker and backup go.
+  saved files and their links are put back, marker and backup go. If only a link
+  cannot be restored, that is reported as an error of its own.
 - **Neither** (killed, or a failed deployment): the marker stays. The next sync
   of the stack puts the saved files back first, so unconfirmed files never
-  become a backup.
+  become a backup. `gitmops adopt` skips a stack with a marker.
 
 `gitmops run` removes `tmp.*` directories left by killed syncs once it holds the
 run lock.

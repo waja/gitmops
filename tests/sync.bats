@@ -251,6 +251,7 @@ FAKE
   [ ! -e "$STACK_ROOT/app/container.conf/.env" ]
   [ ! -L "$STACK_ROOT/app/.env" ]
   [ -L "$STACK_ROOT/app/docker-compose.yml" ]
+  gmfn confirm_stack_files app
   # a link we did not create is left alone
   ln -s somewhere-else "$STACK_ROOT/app/.env"
   run gmfn sync_stack_files app
@@ -1020,6 +1021,7 @@ FAKE
   [ "$status" -eq 0 ]
   [ "$(readlink "$STACK_ROOT/app/.env")" = container.conf/.env ]
   [ "$(cat "$STACK_ROOT/app/.env")" = KEY=value ]
+  gmfn confirm_stack_files app
   # and such a link is not taken for our own dangling one
   rm "$WORK/hosts/host01/app/container.conf/.env"
   commit_push "drop env"
@@ -1294,4 +1296,131 @@ replaced_dir_is_refused() {
   [ -d "$STATE_DIR/tmp.keep" ]
   [ -L "$STATE_DIR/tmp.link01" ]
   [ -e "$T/outside/file" ]
+}
+
+@test "a revert that cannot restore a link says so and does not count as complete" {
+  prepare v1
+  synced app
+  git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
+  commit_push "drop env"
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  echo local >"$STACK_ROOT/app/.env"
+  : >"$LOGGER_LOG"
+  run gmfn revert_stack_files app
+  [ "$status" -eq 2 ]
+  [[ $output == *"exists and is not a symlink"* ]]
+  grep -q 'error: stack=app .*previous files restored, but not all links' "$LOGGER_LOG"
+  # the files themselves are back, nothing is left to restore
+  [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = KEY=value ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  [ "$(cat "$STACK_ROOT/app/.env")" = local ]
+}
+
+@test "the recovery brings the links back even if the sync after it fails" {
+  prepare v1
+  synced app
+  git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
+  commit_push "drop env"
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  # neither confirmed nor reverted, and the next tree cannot be synced at all
+  git -C "$WORK" rm -rq hosts/host01/app/container.conf
+  mkdir -p "$WORK/hosts/host01/app"
+  echo x >"$WORK/hosts/host01/app/other"
+  commit_push "drop container.conf"
+  gmfn sync_repo
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"no container.conf in the repo"* ]]
+  [ "$(cat "$STACK_ROOT/app/.env")" = KEY=value ]
+}
+
+# kill_backup_removal: rm deletes the files of a backup but is killed before it is
+# done with the directory
+kill_backup_removal() {
+  mkdir -p "$T/fakebin"
+  cat >"$T/fakebin/rm" <<FAKE
+#!/bin/bash
+if [[ \$1 == -rf && \${@: -1} == */backups/app/* ]]; then
+  $(command -v rm) -rf -- "\${@: -1}/container.conf/docker-compose.yml"
+  kill -KILL \$PPID
+  exit 137
+fi
+exec $(command -v rm) "\$@"
+FAKE
+  chmod +x "$T/fakebin/rm"
+  export PATH="$T/fakebin:$PATH"
+}
+
+@test "a backup removal cut short during revert or prune leaves no backup that looks complete" {
+  echo 'BACKUP_KEEP=1' >>"$T/gitmops.conf"
+  prepare v1
+  synced app
+  add_stack app v2
+  commit_push v2
+  gmfn sync_repo
+  for fn in revert_stack_files confirm_stack_files; do
+    gmfn sync_stack_files app
+    if [[ $fn == confirm_stack_files ]]; then
+      # something to prune
+      mkdir -p "$STATE_DIR/backups/app/20200101T000000.1/container.conf"
+      echo old >"$STATE_DIR/backups/app/20200101T000000.1/container.conf/docker-compose.yml"
+      echo t >"$STATE_DIR/backups/app/20200101T000000.1/tree"
+    fi
+    kill_backup_removal
+    run gmfn $fn app
+    [ "$status" -ne 0 ]
+    stop_interrupting
+    for d in "$STATE_DIR"/backups/app/*; do
+      [ ! -s "$d/tree" ] || [ -e "$d/container.conf/docker-compose.yml" ]
+    done
+  done
+  # the next confirmed sync clears the leftovers
+  add_stack app v3
+  commit_push v3
+  gmfn sync_repo
+  synced app
+  [ "$(backup_count)" -eq 1 ]
+  [ "$(cat "$STATE_DIR"/backups/app/*/container.conf/docker-compose.yml)" = v2 ]
+}
+
+@test "a recorded success is recognised even if the stack became an orphan since" {
+  prepare v1
+  synced app
+  gmfn state_write app ok treeone commitone
+  add_stack app v2
+  commit_push v2
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  gmfn state_write app ok treetwo "$(git -C "$WORK" rev-parse HEAD)"
+  # killed before the confirmation; the stack leaves the repo and comes back changed
+  gmfn state_set_status app orphan
+  add_stack app v3
+  commit_push v3
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  newest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | tail -n1)
+  [ "$(cat "$newest/container.conf/docker-compose.yml")" = v2 ]
+}
+
+@test "adopt does not record a stack whose file sync was not confirmed" {
+  prepare v1
+  synced app
+  gm adopt >/dev/null
+  before=$(cat "$STATE_DIR/state/app.json")
+  add_stack app v2
+  commit_push v2
+  gmfn sync_repo
+  interrupt_rsync
+  run gmfn sync_stack_files app
+  stop_interrupting
+  run gm adopt
+  [ "$status" -eq 0 ]
+  [[ $output == *"skipped app"* ]]
+  [ "$(cat "$STATE_DIR/state/app.json")" = "$before" ]
+  # the next sync still restores first
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
 }
