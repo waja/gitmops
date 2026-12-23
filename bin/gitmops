@@ -196,8 +196,14 @@ repo_status_write() {
     last_ok=$(state_get _repo last_ok 2>/dev/null || true)
   fi
   tmp=$(mktemp "$f.XXXXXX")
-  jq -n --arg status "$1" --arg head "$head" --arg time "$ts" --arg last_ok "$last_ok" \
-    '{status: $status, head: $head, time: $time} + (if $last_ok == "" then {} else {last_ok: $last_ok} end)' >"$tmp"
+  # Explicit: errexit is off here, sync_repo is called from "||". A failed write
+  # (full disk) must not replace the old file, last_ok would be lost.
+  if ! jq -n --arg status "$1" --arg head "$head" --arg time "$ts" --arg last_ok "$last_ok" \
+    '{status: $status, head: $head, time: $time} + (if $last_ok == "" then {} else {last_ok: $last_ok} end)' >"$tmp"; then
+    rm -f -- "$tmp"
+    echo "gitmops: cannot write $f" >&2
+    return 1
+  fi
   state_commit "$tmp" "$f"
 }
 

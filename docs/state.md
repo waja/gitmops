@@ -11,6 +11,8 @@ STATE_DIR/               0711  others may pass through, not list
   repo/                  0700  clone of the stacks repo
   backups/               0700  files saved before each sync
     <stack>/             0700
+  inflight/              0700  markers of running or interrupted file syncs
+  tmp.*                  0700  exports of a running or killed file sync
   gitmops.lock           0600  run lock
 ```
 

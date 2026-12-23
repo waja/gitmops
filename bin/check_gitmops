@@ -81,7 +81,7 @@ age_of() {
 }
 
 dir=$STATE_DIR/state
-[[ -d $dir ]] || unknown "state directory $dir does not exist (gitmops never ran?)"
+[[ -d $dir ]] || unknown "state directory $dir is missing or not accessible (gitmops never ran?)"
 
 total=0 n_ok=0 n_warn=0 n_crit=0 n_unknown=0 acked=0
 crit_items="" warn_items="" unknown_items=""
@@ -98,7 +98,7 @@ add() { # add LEVEL ITEM
 repo=$dir/_repo.json
 run_age=""
 if [[ ! -f $repo ]]; then
-  unknown "no $repo, gitmops has not completed a run yet"
+  unknown "$repo is missing or not accessible (no completed run yet?)"
 fi
 repo_fields=$(jq -r '[.status // "", .time // "", .last_ok // ""] | join("|")' "$repo" 2>/dev/null) ||
   unknown "$repo is not valid JSON"

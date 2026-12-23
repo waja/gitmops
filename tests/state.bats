@@ -136,3 +136,22 @@ adopted() {
   [ "$(mode "$T/outside")" = 755 ]
   [ "$(mode "$T/outside/app")" = 755 ]
 }
+
+@test "a failed write of the repo status keeps the old file and stops the run" {
+  adopted
+  cp "$STATE_DIR/state/_repo.json" "$T/before.json"
+  mkdir "$T/fakebin"
+  cat >"$T/fakebin/jq" <<FAKE
+#!/bin/bash
+# a full disk: writing the repo status fails, everything else works
+if [[ \$1 == -n && \$* == *last_ok* ]]; then exit 5; fi
+exec $(command -v jq) "\$@"
+FAKE
+  chmod +x "$T/fakebin/jq"
+  PATH="$T/fakebin:$PATH" run gm run
+  [ "$status" -ne 0 ]
+  [[ $output == *"cannot write $STATE_DIR/state/_repo.json"* ]]
+  cmp "$STATE_DIR/state/_repo.json" "$T/before.json"
+  # no temporary file stays behind
+  [ "$(ls -A "$STATE_DIR/state" | sort | tr '\n' ' ')" = "_repo.json app.json " ]
+}
