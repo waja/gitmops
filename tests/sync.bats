@@ -563,7 +563,7 @@ stop_interrupting() {
   [ "$status" -eq 0 ]
   [[ $output == *"earlier file sync did not finish"* ]]
   [[ $output == *"interrupted sync restored"* ]]
-  grep -q 'stack=app interrupted file sync restored' "$LOGGER_LOG"
+  grep -q "stack=app commit=$(git -C "$WORK" rev-parse --short=7 HEAD) interrupted file sync restored" "$LOGGER_LOG"
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
   [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
   [ ! -e "$STATE_DIR/inflight/app" ]
@@ -596,7 +596,7 @@ stop_interrupting() {
   interrupt_rsync
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
-  [ "$(tr '\0' '|' <"$STATE_DIR/inflight/app")" = "none|$(realpath "$STACK_ROOT/app")|" ]
+  [ "$(tr '\0' '|' <"$STATE_DIR/inflight/app")" = "none|$(realpath "$STACK_ROOT/app")|$(git -C "$WORK" rev-parse HEAD)|" ]
   stop_interrupting
   run gmfn sync_stack_files app
   [ "$status" -eq 0 ]
@@ -619,7 +619,7 @@ stop_interrupting() {
   BREAK_RESTORE=1 run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
   [[ $output == *"after the interrupted sync failed"* ]]
-  grep -q 'stack=app restoring after an interrupted file sync failed' "$LOGGER_LOG"
+  grep -q 'stack=app commit=[0-9a-f]\{7\} restoring after an interrupted file sync failed' "$LOGGER_LOG"
   [ -s "$STATE_DIR/inflight/app" ]
   # nothing was overwritten on top of the unknown state
   [ -e "$STACK_ROOT/app/container.conf/partial" ]

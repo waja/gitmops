@@ -315,15 +315,18 @@ write_marker() {
 # it is still there, an earlier run was killed or lost power half way and
 # container.conf may be a mix of old and new files. Put the saved files back
 # before anything else; if that is not possible, refuse to continue.
-# The marker holds two NUL-terminated fields (paths may contain newlines): the
-# backup (or "none") and the resolved stack directory it belongs to.
+# The marker holds three NUL-terminated fields (paths may contain newlines): the
+# backup (or "none"), the resolved stack directory it belongs to and the commit
+# being synced (only used for the log).
 recover_interrupted_sync() {
-  local rc=0
+  # restore_interrupted_files sets mcommit (dynamic scope) from the marker.
+  local rc=0 mcommit=unknown
   restore_interrupted_files "$@" || rc=$?
+  [[ $mcommit =~ ^[0-9a-f]{7,64}$ ]] && mcommit=${mcommit:0:7} || mcommit=unknown
   if ((rc == 0)); then
-    log "stack=$1 interrupted file sync restored"
+    log "stack=$1 commit=$mcommit interrupted file sync restored"
   else
-    log "stack=$1 restoring after an interrupted file sync failed, the stack is not touched further"
+    log "stack=$1 commit=$mcommit restoring after an interrupted file sync failed, the stack is not touched further"
   fi
   return "$rc"
 }
@@ -335,7 +338,7 @@ restore_interrupted_files() {
     echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
     return 1
   fi
-  if ! { IFS= read -r -d '' saved && IFS= read -r -d '' dest; } <"$marker"; then
+  if ! { IFS= read -r -d '' saved && IFS= read -r -d '' dest && { IFS= read -r -d '' mcommit || mcommit=unknown; }; } <"$marker"; then
     echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
     return 1
   fi
@@ -502,7 +505,7 @@ sync_stack_files() {
     fi
   fi
   # From here on container.conf may be half written until the marker is removed.
-  if ! write_marker "$marker" "${backup:-none}" "$stack_real"; then
+  if ! write_marker "$marker" "${backup:-none}" "$stack_real" "$commit"; then
     rm -rf -- "${tmp:?}"
     [[ -z $backup ]] || rm -rf -- "${backup:?}"
     echo "gitmops: cannot write the sync marker $marker, not syncing stack $stack" >&2
