@@ -21,7 +21,7 @@ prepare() {
   [ "$(readlink "$STACK_ROOT/app/.env")" = container.conf/.env ]
   [ "$(readlink "$STACK_ROOT/app/docker-compose.yml")" = container.conf/docker-compose.yml ]
   [ "$(cat "$STACK_ROOT/app/docker-compose.yml")" = v1 ]
-  grep -q 'stack=app files synced' "$LOGGER_LOG"
+  grep -q "stack=app files synced commit=$(git -C "$WORK" rev-parse --short=7 HEAD) tree=" "$LOGGER_LOG"
 }
 
 @test "data, secrets.env and other files in the stack directory are untouched" {
@@ -147,7 +147,7 @@ prepare() {
   [ "$status" -ne 0 ]
   [[ $output == *"no container.conf"* ]]
   [ ! -e "$STACK_ROOT/app" ]
-  [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+  [ -z "$(find "$STATE_DIR" -mindepth 1 -maxdepth 1 -name 'tmp.*' -printf x)" ]
 }
 
 @test "sourcing bin/gitmops does not run it" {
@@ -210,7 +210,7 @@ FAKE
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
   [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = KEY=value ]
   [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
-  [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+  [ -z "$(find "$STATE_DIR" -mindepth 1 -maxdepth 1 -name 'tmp.*' -printf x)" ]
 }
 
 @test "a failed first sync leaves an empty container.conf, not half the files" {
@@ -231,7 +231,7 @@ FAKE
   [ "$status" -ne 0 ]
   [[ $output == *"symlink"* ]]
   [ -z "$(ls -A "$T/elsewhere")" ]
-  [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+  [ -z "$(find "$STATE_DIR" -mindepth 1 -maxdepth 1 -name 'tmp.*' -printf x)" ]
 }
 
 @test "a link whose file left the repo is removed, foreign links stay" {
@@ -325,7 +325,7 @@ backup_count() {
     [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
     # no half-written backup, no temp dir
     [ "$(backup_count 2>/dev/null || echo 0)" -eq "$before" ]
-    [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+    [ -z "$(find "$STATE_DIR" -mindepth 1 -maxdepth 1 -name 'tmp.*' -printf x)" ]
   done
 }
 
@@ -401,7 +401,7 @@ backup_count() {
   [[ $output == *"not a plain directory"* ]]
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = deployed ]
   [ ! -e "$STACK_ROOT/app/container.conf/host-only" ]
-  [ -z "$(ls -A "$STATE_DIR" | grep '^tmp\.')" ]
+  [ -z "$(find "$STATE_DIR" -mindepth 1 -maxdepth 1 -name 'tmp.*' -printf x)" ]
 }
 
 @test "a failing ensure_link fails the sync also when called inside an if" {
@@ -563,6 +563,7 @@ stop_interrupting() {
   [ "$status" -eq 0 ]
   [[ $output == *"earlier file sync did not finish"* ]]
   [[ $output == *"interrupted sync restored"* ]]
+  grep -q 'stack=app interrupted file sync restored' "$LOGGER_LOG"
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
   [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
   [ ! -e "$STATE_DIR/inflight/app" ]
@@ -618,6 +619,7 @@ stop_interrupting() {
   BREAK_RESTORE=1 run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
   [[ $output == *"after the interrupted sync failed"* ]]
+  grep -q 'stack=app restoring after an interrupted file sync failed' "$LOGGER_LOG"
   [ -s "$STATE_DIR/inflight/app" ]
   # nothing was overwritten on top of the unknown state
   [ -e "$STACK_ROOT/app/container.conf/partial" ]

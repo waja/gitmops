@@ -318,6 +318,17 @@ write_marker() {
 # The marker holds two NUL-terminated fields (paths may contain newlines): the
 # backup (or "none") and the resolved stack directory it belongs to.
 recover_interrupted_sync() {
+  local rc=0
+  restore_interrupted_files "$@" || rc=$?
+  if ((rc == 0)); then
+    log "stack=$1 interrupted file sync restored"
+  else
+    log "stack=$1 restoring after an interrupted file sync failed, the stack is not touched further"
+  fi
+  return "$rc"
+}
+
+restore_interrupted_files() {
   local stack=$1 stack_dir=$2 marker=$3 saved="" dest="" src="" tmp=""
   echo "gitmops: stack $stack: an earlier file sync did not finish, restoring the saved files first" >&2
   if [[ -L $marker || ! -f $marker ]]; then
@@ -411,7 +422,7 @@ export_container_conf() {
 # marker, and the previous ones are in the newest backup. The caller must not
 # deploy after any error from here.
 sync_stack_files() {
-  local stack=$1 stack_dir stack_real tree tmp listing backup_root backup="" old_tree restore_src marker d rc=0
+  local stack=$1 stack_dir stack_real tree commit tmp listing backup_root backup="" old_tree restore_src marker d rc=0
   # rsync --delete runs below: never trust the caller with the name or the root.
   [[ $stack =~ $STACK_NAME_RE ]] || die "refusing to sync invalid stack name ${stack@Q}"
   [[ -n $STACK_ROOT && $STACK_ROOT == /* ]] || die "STACK_ROOT must be an absolute path"
@@ -443,6 +454,7 @@ sync_stack_files() {
     recover_interrupted_sync "$stack" "$stack_dir" "$marker" || return 1
   fi
   tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
+  commit=$(g rev-parse HEAD)
   if ! tmp=$(mktemp -d "$STATE_DIR/tmp.XXXXXX"); then
     echo "gitmops: cannot create a temporary directory in $STATE_DIR, not syncing stack $stack" >&2
     return 1
@@ -532,7 +544,7 @@ sync_stack_files() {
   if [[ -n $backup ]]; then
     prune_backups "$backup_root" || return 1
   fi
-  log "stack=$stack files synced tree=${tree:0:7}"
+  log "stack=$stack files synced commit=${commit:0:7} tree=${tree:0:7}"
 }
 
 # Print "stack<TAB>action": new, changed, unchanged or orphan.

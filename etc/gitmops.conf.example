@@ -30,7 +30,9 @@ WAIT_TIMEOUT=120
 GRACE_SECONDS=15
 # Number of previous states kept per stack for manual rollback. An integer from
 # 1 to 999999, checked on every command (also "status"). The file sync that
-# makes the backups is not called by "gitmops run" yet.
+# makes the backups is not called by "gitmops run" yet. Older backups are only
+# removed after a fully successful sync: while a stack keeps failing, every
+# attempt adds a backup and the count can exceed BACKUP_KEEP (disk space).
 BACKUP_KEEP=3
 
 # --- Notifications (both off by default) ---
