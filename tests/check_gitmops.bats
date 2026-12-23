@@ -16,12 +16,14 @@ ago() {
 }
 
 # repo STATUS [MINUTES_AGO [LAST_OK_MINUTES_AGO]]: time is the last attempt;
-# last_ok is only written when given (old files have none).
+# last_ok defaults to the same time for status ok; "none" leaves it out.
 repo() {
   mkdir -p "$STATE_DIR/state"
   jq -n --arg s "$1" --arg t "$(ago "${2:-1}")" '{status: $s, head: "abc", time: $t}' >"$STATE_DIR/state/_repo.json"
-  if [[ -n ${3:-} ]]; then
-    jq --arg t "$(ago "$3")" '. + {last_ok: $t}' "$STATE_DIR/state/_repo.json" >"$T/r.json"
+  local ok=${3:-}
+  [[ -n $ok || $1 != ok ]] || ok=${2:-1}
+  if [[ -n $ok && $ok != none ]]; then
+    jq --arg t "$(ago "$ok")" '. + {last_ok: $t}' "$STATE_DIR/state/_repo.json" >"$T/r.json"
     mv "$T/r.json" "$STATE_DIR/state/_repo.json"
   fi
 }
@@ -100,7 +102,7 @@ stack() {
   stack app ok
   run chk
   [ "$status" -eq 2 ]
-  [[ $output == *"last successful fetch 31 min ago"* ]]
+  [[ $output == *"last successful run 31 min ago"* ]]
   run chk --max-age 60
   [ "$status" -eq 0 ]
   repo ok 5
@@ -234,7 +236,7 @@ stack() {
   repo fetch_failed 1 45
   run chk
   [ "$status" -eq 2 ]
-  [[ $output == *"CRIT: last successful fetch 45 min ago"* && $output == *"WARN: repo=fetch_failed"* ]]
+  [[ $output == *"CRIT: last successful run 45 min ago"* && $output == *"WARN: repo=fetch_failed"* ]]
   # --max-age applies to last_ok
   run chk --max-age 60
   [ "$status" -eq 1 ]
@@ -253,18 +255,28 @@ stack() {
   repo fetch_failed 1
   run chk
   [ "$status" -eq 3 ]
-  [[ $output == *"no successful fetch recorded"* ]]
+  [[ $output == *"no successful run recorded"* ]]
   [[ $output != *"last_ok_age"* ]]
 }
 
-@test "a state file from before last_ok counts time as last_ok while the status is ok" {
+@test "a fetch without a completed run does not count as a success" {
   stack app ok
-  repo ok 5
+  repo ok 1 none
+  run chk
+  [ "$status" -eq 3 ]
+  [[ $output == *"no successful run recorded"* ]]
+}
+
+@test "a new stack without a status is pending, not unknown" {
+  repo ok
+  stack app ok
+  jq -n --arg t "$(ago 5)" '{stack: "new", pending_since: $t}' >"$STATE_DIR/state/new.json"
   run chk
   [ "$status" -eq 0 ]
-  repo ok 45
+  jq -n --arg t "$(ago 31)" '{stack: "new", pending_since: $t}' >"$STATE_DIR/state/new.json"
   run chk
-  [ "$status" -eq 2 ]
+  [ "$status" -eq 1 ]
+  [[ $output == *"new=pending 31 min"* ]]
 }
 
 @test "an invalid or future last_ok is UNKNOWN" {

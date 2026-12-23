@@ -7,7 +7,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 STATE_DIR=/var/lib/gitmops
-MAX_AGE=30      # minutes since the last successful fetch before CRITICAL
+MAX_AGE=30      # minutes since the last successful run before CRITICAL
 PENDING_WARN=30 # minutes a new commit may wait before WARNING
 
 usage() {
@@ -16,7 +16,7 @@ Usage: check_gitmops [-d STATE_DIR] [--max-age MINUTES] [--pending-warn MINUTES]
 
 Checks the state files of gitmops (STATE_DIR/state/*.json).
   -d, --state-dir DIR     state directory (default /var/lib/gitmops)
-  --max-age MINUTES       CRITICAL if the last successful fetch is older
+  --max-age MINUTES       CRITICAL if the last successful run is older
                           (default 30)
   --pending-warn MINUTES  WARNING if a new commit is not deployed after this
                           long (default 30)
@@ -103,13 +103,10 @@ fi
 repo_fields=$(jq -r '[.status // "", .time // "", .last_ok // ""] | join("|")' "$repo" 2>/dev/null) ||
   unknown "$repo is not valid JSON"
 IFS='|' read -r repo_status repo_time repo_last_ok <<<"$repo_fields"
-# time is the last attempt, last_ok the last successful fetch. A file from
-# before last_ok existed counts its time as last_ok if the status is ok.
+# time is the last attempt, last_ok the last run that got to its end. Status ok
+# only means that the fetch worked, so time never stands in for last_ok.
 run_age=$(age_of "$repo_time")
 [[ -n $run_age ]] || unknown "$repo has no valid time"
-if [[ -z $repo_last_ok && $repo_status == ok ]]; then
-  repo_last_ok=$repo_time
-fi
 ok_age=""
 case $repo_status in
   ok) ;;
@@ -117,7 +114,7 @@ case $repo_status in
   *) add unknown "repo=${repo_status:-none}" ;;
 esac
 if [[ -z $repo_last_ok ]]; then
-  add unknown "no successful fetch recorded"
+  add unknown "no successful run recorded"
 else
   ok_age=$(age_of "$repo_last_ok")
   if [[ -z $ok_age ]]; then
@@ -127,7 +124,7 @@ else
     add unknown "last_ok is in the future"
     ok_age=""
   elif ((ok_age > MAX_AGE * 60)); then
-    add crit "last successful fetch $((ok_age / 60)) min ago"
+    add crit "last successful run $((ok_age / 60)) min ago"
   fi
 fi
 
@@ -146,6 +143,8 @@ for f in "$dir"/*.json; do
   level=ok
   case $status in
     ok) ;;
+    # Never deployed yet: only pending_since below counts.
+    "") [[ -n $pending_since ]] || level=unknown ;;
     failed | rolled_back)
       # An acknowledgement only counts for the very tree that failed.
       if [[ -n $failed_tree && $ack_tree == "$failed_tree" ]]; then

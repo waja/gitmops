@@ -182,28 +182,70 @@ state_set_status() {
 
 # Repo-level status (ok, fetch_failed) lives in state/_repo.json.
 repo_status_write() {
-  local f tmp head="" ts last_ok=""
+  local f tmp head="" last_ok
   f=$(state_file _repo)
   state_dirs
   if have_repo; then
     head=$(g rev-parse HEAD 2>/dev/null || true)
   fi
-  ts=$(now)
-  # time is the last attempt; last_ok is the last successful fetch and fast-forward.
-  if [[ $1 == ok ]]; then
-    last_ok=$ts
-  else
-    last_ok=$(state_get _repo last_ok 2>/dev/null || true)
-  fi
+  # time is the last attempt. last_ok is only carried over here, see run_completed.
+  last_ok=$(state_get _repo last_ok 2>/dev/null || true)
   tmp=$(mktemp "$f.XXXXXX")
   # Explicit: errexit is off here, sync_repo is called from "||". A failed write
   # (full disk) must not replace the old file, last_ok would be lost.
-  if ! jq -n --arg status "$1" --arg head "$head" --arg time "$ts" --arg last_ok "$last_ok" \
+  if ! jq -n --arg status "$1" --arg head "$head" --arg time "$(now)" --arg last_ok "$last_ok" \
     '{status: $status, head: $head, time: $time} + (if $last_ok == "" then {} else {last_ok: $last_ok} end)' >"$tmp"; then
     rm -f -- "$tmp"
     echo "gitmops: cannot write $f" >&2
     return 1
   fi
+  state_commit "$tmp" "$f"
+}
+
+# The run got to its end: only now last_ok moves. A run that aborts after the
+# fetch must look stale to the monitoring. Failed stacks do not count here, they
+# have their own status.
+run_completed() {
+  local f tmp
+  f=$(state_file _repo)
+  tmp=$(mktemp "$f.XXXXXX")
+  if ! jq --arg t "$(now)" '.last_ok = $t' "$f" >"$tmp"; then
+    rm -f -- "$tmp"
+    echo "gitmops: cannot write $f" >&2
+    return 1
+  fi
+  state_commit "$tmp" "$f"
+}
+
+# Remember since when a new tree waits to be deployed: stack tree. Keeps an
+# earlier time and creates the file for a stack that was never deployed. A tree
+# that already failed is not waiting, it is not tried again.
+state_set_pending() {
+  local f tmp
+  f=$(state_file "$1")
+  [[ $(state_get "$1" failed_tree) != "$2" ]] || return 0
+  [[ -z $(state_get "$1" pending_since) ]] || return 0
+  tmp=$(mktemp "$f.XXXXXX")
+  if [[ -f $f ]]; then
+    jq --arg t "$(now)" '.pending_since = $t' "$f" >"$tmp"
+  else
+    jq -n --arg stack "$1" --arg t "$(now)" '{stack: $stack, pending_since: $t}' >"$tmp"
+  fi
+  state_commit "$tmp" "$f"
+}
+
+# Nothing waits any more: drop pending_since. A file that held nothing else (the
+# stack left the repo before its first deployment) goes away completely.
+state_clear_pending() {
+  local f tmp
+  f=$(state_file "$1")
+  [[ -n $(state_get "$1" pending_since) ]] || return 0
+  if [[ -z $(state_get "$1" status) ]]; then
+    rm -f -- "$f"
+    return 0
+  fi
+  tmp=$(mktemp "$f.XXXXXX")
+  jq 'del(.pending_since)' "$f" >"$tmp"
   state_commit "$tmp" "$f"
 }
 
@@ -276,6 +318,12 @@ repo_stacks() {
 
 # ---- stack files -----------------------------------------------------------
 
+# Delete one backup, its tree file first: a removal that is cut short must leave
+# something that counts as incomplete, not a backup with missing files.
+remove_backup() {
+  rm -f -- "${1:?}/tree" && rm -rf -- "${1:?}"
+}
+
 # Keep the newest BACKUP_KEEP backups of a stack, delete the rest. The optional
 # second argument is the backup just made: it always stays and counts as one,
 # even if a clock set back makes its name sort before older ones.
@@ -296,7 +344,7 @@ prune_backups() {
   done
   while ((${#all[@]} > 0 && ${#all[@]} + has > BACKUP_KEEP)); do
     b=${all[0]}
-    if ! rm -rf -- "$b"; then
+    if ! remove_backup "$b"; then
       echo "gitmops: cannot remove old backup $b" >&2
       return 1
     fi
@@ -369,19 +417,27 @@ dir_identity() {
 }
 
 # A marker in STATE_DIR/inflight/<stack> exists from the moment the files are
-# about to be overwritten until they are known to be complete or restored. If
-# it is still there, an earlier run was killed or lost power half way and
-# container.conf may be a mix of old and new files. Put the saved files back
-# before anything else; if that is not possible, refuse to continue.
+# about to be overwritten until the deployment is confirmed or the files are
+# restored. If it is still there at the next sync, the earlier attempt failed or
+# was killed, and container.conf holds unconfirmed files or a mix of old and new
+# ones. Put the saved files back before anything else; if that is not possible,
+# refuse to continue.
 # The marker holds four NUL-terminated fields (paths may contain newlines): the
 # backup (or "none"), the resolved stack directory it belongs to, the commit
-# being synced (only used for the log) and the identity of container.conf.
+# being synced (for the log and marker_confirmed) and the identity of
+# container.conf.
 recover_interrupted_sync() {
   # restore_interrupted_files sets mcommit (dynamic scope) from the marker.
   local rc=0 mcommit=unknown
+  echo "gitmops: stack $1: an earlier file sync did not finish or was not confirmed, restoring the saved files first" >&2
   restore_interrupted_files "$@" || rc=$?
   [[ $mcommit =~ ^[0-9a-f]{7,64}$ ]] && mcommit=${mcommit:0:7} || mcommit=unknown
-  if ((rc == 0)); then
+  if ((rc == 2)); then
+    # The files are what matters here: the sync that follows needs its own links
+    # and fails itself if they cannot be made.
+    log "warning: stack=$1 commit=$mcommit interrupted file sync restored, but not all links"
+    rc=0
+  elif ((rc == 0)); then
     log "stack=$1 commit=$mcommit interrupted file sync restored"
   else
     log "stack=$1 commit=$mcommit restoring after an interrupted file sync failed, the stack is not touched further"
@@ -389,9 +445,10 @@ recover_interrupted_sync() {
   return "$rc"
 }
 
+# Returns 0 when files and links are back, 2 when the files are back but a link is
+# missing or wrong, anything else when the files could not be restored.
 restore_interrupted_files() {
-  local stack=$1 stack_dir=$2 marker=$3 saved="" dest="" ident="" current="" src="" tmp=""
-  echo "gitmops: stack $stack: an earlier file sync did not finish, restoring the saved files first" >&2
+  local stack=$1 stack_dir=$2 marker=$3 saved="" dest="" ident="" current="" src="" tmp="" rc=0
   if [[ -L $marker || ! -f $marker ]]; then
     echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
     return 1
@@ -411,7 +468,7 @@ restore_interrupted_files() {
   # it cannot be ".." itself.
   if [[ $saved != none ]] &&
     ! [[ ${saved%/*} == "$STATE_DIR/backups/$stack" && ${saved##*/} =~ ^[0-9][0-9T.]*$ && ! -L $saved &&
-      -d $saved/container.conf && ! -L $saved/container.conf && -f $saved/tree ]]; then
+      -d $saved/container.conf && ! -L $saved/container.conf && -s $saved/tree ]]; then
     echo "gitmops: sync marker $marker points to no usable backup (${saved@Q}), not touching stack $stack" >&2
     return 1
   fi
@@ -435,8 +492,67 @@ restore_interrupted_files() {
     return 1
   fi
   [[ -z $tmp ]] || rm -rf -- "${tmp:?}"
+  # The restored files may need other links than the new ones did. Before the
+  # marker goes, so that a kill in between is repaired by the next sync.
+  ensure_link "$stack_dir" .env || rc=2
+  ensure_link "$stack_dir" docker-compose.yml || rc=2
   rm -f -- "$marker" || return 1
+  # The saved files are live again, so this copy is redundant: repeated failures
+  # must not pile up backups. If it cannot be removed the restore still counts.
+  if [[ $saved != none ]] && ! remove_backup "$saved"; then
+    echo "gitmops: cannot remove the restored backup $saved" >&2
+  fi
   echo "gitmops: stack $stack: files of the interrupted sync restored" >&2
+  return "$rc"
+}
+
+# Undo a sync that was not confirmed: the saved files and their links come back.
+# Returns 2 when the files are back but a link is not: the stack must not be
+# started like that, compose would read a wrong or no .env. If the files cannot
+# be restored it returns 1, the marker stays and the next sync tries again.
+revert_stack_files() {
+  local stack=$1 stack_dir=$STACK_ROOT/$1 mcommit=unknown rc=0
+  restore_interrupted_files "$stack" "$stack_dir" "$STATE_DIR/inflight/$stack" || rc=$?
+  case $rc in
+    0) log "stack=$stack commit=${mcommit:0:7} previous files restored" ;;
+    2) log "error: stack=$stack commit=${mcommit:0:7} previous files restored, but not all links" ;;
+    *)
+      log "error: stack=$stack restoring the previous files failed"
+      return 1
+      ;;
+  esac
+  return "$rc"
+}
+
+# The deployment of the synced files succeeded: drop the marker and delete old
+# backups. Call it after the new state is written: is it interrupted in between,
+# recover_interrupted_sync sees the recorded commit and does not go back.
+confirm_stack_files() {
+  local stack=$1 marker=$STATE_DIR/inflight/$1 saved=""
+  if [[ -L $marker || ! -f $marker ]] || ! IFS= read -r -d '' saved <"$marker"; then
+    echo "gitmops: unreadable sync marker $marker, cannot confirm stack $stack" >&2
+    return 1
+  fi
+  if ! rm -f -- "$marker"; then
+    echo "gitmops: cannot remove the sync marker $marker" >&2
+    return 1
+  fi
+  [[ $saved != none ]] || return 0
+  # Only reported: the deployment is fine, and the next one prunes again.
+  if ! prune_backups "$STATE_DIR/backups/$stack" "$saved"; then
+    log "warning: stack=$stack old backups could not be removed"
+  fi
+}
+
+# marker_confirmed STACK MARKER: the state already records the marker's commit as
+# deployed, only the confirmation was cut short. The status does not matter: the
+# commit is only ever written for a successful deployment, and the stack may have
+# become an orphan since.
+marker_confirmed() {
+  local c=""
+  [[ ! -L $2 && -f $2 ]] || return 1
+  { IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' c; } <"$2" || return 1
+  [[ -n $c && $(state_get "$1" commit) == "$c" ]]
 }
 
 # Write the committed files of container.conf from TREEISH into DEST, straight
@@ -489,12 +605,15 @@ export_container_conf() {
 # Copy the repo's container.conf of a stack into STACK_ROOT/<stack>/container.conf.
 # Only that directory is written: data/, secrets.env and everything else in the
 # stack directory stay untouched. The previous files are saved first and put
-# back if the copy fails half way.
-# A failing link does not undo the copy: the new files stay, complete, without a
-# marker, and the previous ones are in the newest backup. The caller must not
-# deploy after any error from here.
+# back if anything fails, also a link. The caller must not deploy after any error
+# from here.
+# After a success the files are unconfirmed and the marker stays. The caller ends
+# the attempt with confirm_stack_files or revert_stack_files; if it does neither,
+# the next sync restores the saved files first.
+# The caller must hold the run lock from before this call until the attempt has
+# ended: a second run would take the marker for an interrupted sync.
 sync_stack_files() {
-  local stack=$1 stack_dir stack_real ident tree commit tmp listing backup_root backup="" old_tree restore_src marker d rc=0
+  local stack=$1 stack_dir stack_real ident tree commit tmp listing backup_root backup="" old_tree marker d rc=0
   # rsync --delete runs below: never trust the caller with the name or the root.
   [[ $stack =~ $STACK_NAME_RE ]] || die "refusing to sync invalid stack name ${stack@Q}"
   [[ -n $STACK_ROOT && $STACK_ROOT == /* ]] || die "STACK_ROOT must be an absolute path"
@@ -523,7 +642,11 @@ sync_stack_files() {
   fi
   mkdir -p "$STATE_DIR"
   if [[ -e $marker || -L $marker ]]; then
-    recover_interrupted_sync "$stack" "$stack_dir" "$marker" || return 1
+    if marker_confirmed "$stack" "$marker"; then
+      confirm_stack_files "$stack" || return 1
+    else
+      recover_interrupted_sync "$stack" "$stack_dir" "$marker" || return 1
+    fi
   fi
   tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
   commit=$(g rev-parse HEAD)
@@ -553,10 +676,11 @@ sync_stack_files() {
     return 1
   fi
   if [[ -n $listing ]]; then
-    # A backup without its tree file was cut short before anything was synced.
+    # A backup without its tree file, or with an empty one, was cut short before
+    # anything was synced. A complete one holds at least a newline.
     for d in "$backup_root"/*; do
-      [[ -d $d && ! -L $d && ${d##*/} =~ ^[0-9T.]+$ && ! -e $d/tree ]] || continue
-      rm -rf -- "${d:?}"
+      [[ -d $d && ! -L $d && ${d##*/} =~ ^[0-9T.]+$ && ! -s $d/tree ]] || continue
+      rm -rf -- "${d:?}" || echo "gitmops: cannot remove incomplete backup $d" >&2
     done
     backup=$backup_root/$(date -u +%Y%m%dT%H%M%S.%N)
     if ! (umask 077 && mkdir -p "$backup_root" && mkdir "$backup"); then
@@ -588,34 +712,21 @@ sync_stack_files() {
   if ((rc != 0)); then
     # Do not leave a mix of old and new files: restore the saved state (or an
     # empty directory if there was none).
-    if [[ -z $backup ]]; then
-      mkdir -p "$tmp/empty"
-      restore_src=$tmp/empty
-    else
-      restore_src=$backup/container.conf
-    fi
-    if restore_files "$restore_src" "$stack_dir/container.conf"; then
-      # Consistent again. If the marker cannot be removed the next run restores once more.
-      rm -f -- "$marker" || true
-      echo "gitmops: copying files of stack $stack failed, previous files restored" >&2
-    else
-      echo "gitmops: copying files of stack $stack failed and restoring the previous files failed too, $stack_dir/container.conf may be inconsistent${backup:+ (saved copy: $backup/container.conf)}" >&2
-    fi
+    echo "gitmops: copying files of stack $stack failed" >&2
+  # Explicit: errexit is off inside a function that is called from "if" or "||".
+  elif ! ensure_link "$stack_dir" .env || ! ensure_link "$stack_dir" docker-compose.yml; then
+    rc=1
   fi
   rm -rf -- "${tmp:?}"
-  ((rc == 0)) || return 1
-  # The files are complete. If the marker stays, the next run restores the
-  # saved files and syncs again, which is safe.
-  if ! rm -f -- "$marker"; then
-    echo "gitmops: cannot remove the sync marker $marker" >&2
+  if ((rc != 0)); then
+    rc=0
+    revert_stack_files "$stack" || rc=$?
+    case $rc in
+      0) echo "gitmops: stack $stack not synced, previous files restored" >&2 ;;
+      2) echo "gitmops: stack $stack not synced, previous files restored, but a link in $stack_dir is missing or wrong" >&2 ;;
+      *) echo "gitmops: stack $stack not synced and restoring the previous files failed too, $stack_dir/container.conf may be inconsistent${backup:+ (saved copy: $backup/container.conf)}" >&2 ;;
+    esac
     return 1
-  fi
-  # Explicit: errexit is off inside a function that is called from "if" or "||".
-  ensure_link "$stack_dir" .env || return 1
-  ensure_link "$stack_dir" docker-compose.yml || return 1
-  # Last step: only a fully successful sync may delete older backups.
-  if [[ -n $backup ]]; then
-    prune_backups "$backup_root" "$backup" || return 1
   fi
   log "stack=$stack files synced commit=${commit:0:7} tree=${tree:0:7}"
 }
@@ -668,16 +779,33 @@ need_repo() {
   have_repo || die "no local clone at $REPO_DIR; run 'gitmops run' first"
 }
 
+# A killed sync leaves its export in STATE_DIR/tmp.*. Only call it with the run
+# lock held, a running sync needs its own.
+clean_leftovers() {
+  local d
+  [[ ! -L $STATE_DIR ]] || return 0
+  for d in "$STATE_DIR"/tmp.*; do
+    [[ -d $d && ! -L $d && ${d##*/} =~ ^tmp\.[A-Za-z0-9]{6}$ ]] || continue
+    rm -rf -- "${d:?}" || echo "gitmops: cannot remove leftover $d" >&2
+  done
+}
+
 cmd_run() {
-  local s act pending=0 lines
+  local s act tree pending=0 lines
   acquire_lock || exit 0
+  clean_leftovers
   sync_repo || exit 1
   lines=$(plan)
   while IFS=$'\t' read -r s act; do
     [[ -n $s ]] || continue
     case $act in
-      new | changed) pending=$((pending + 1)) ;;
+      new | changed)
+        tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
+        state_set_pending "$s" "$tree"
+        pending=$((pending + 1))
+        ;;
       unchanged)
+        state_clear_pending "$s"
         # A stack that came back unchanged after being orphaned is fine again.
         if [[ $(state_get "$s" status) == orphan ]]; then
           state_set_status "$s" ok
@@ -685,6 +813,9 @@ cmd_run() {
         fi
         ;;
       orphan)
+        state_clear_pending "$s"
+        # Never deployed and gone again: nothing is left on the host.
+        [[ -f $(state_file "$s") ]] || continue
         if [[ $(state_get "$s" status) != orphan ]]; then
           state_set_status "$s" orphan
           log "stack=$s status=orphan (not in repo, left untouched)"
@@ -696,6 +827,7 @@ cmd_run() {
     log "error: $pending stack(s) need deploying, deploy is not implemented yet"
     die "$pending stack(s) need deploying, but deploy is not implemented yet"
   fi
+  run_completed
 }
 
 cmd_dry_run() {
@@ -745,7 +877,11 @@ cmd_adopt() {
   listing=$(repo_stacks)
   while IFS= read -r s; do
     [[ -n $s ]] || continue
-    if [[ -d $STACK_ROOT/$s ]]; then
+    if [[ -e $STATE_DIR/inflight/$s || -L $STATE_DIR/inflight/$s ]]; then
+      # Its files may be half written: recording them as deployed would hide that.
+      log "warning: stack=$s not adopted, its last file sync was not confirmed"
+      echo "gitmops: skipped $s, its last file sync was not confirmed; check $STACK_ROOT/$s/container.conf, then remove $STATE_DIR/inflight/$s and adopt again" >&2
+    elif [[ -d $STACK_ROOT/$s ]]; then
       tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
       state_write "$s" ok "$tree" "$commit"
       log "stack=$s adopted tree=${tree:0:7} commit=${commit:0:7}"
@@ -754,6 +890,7 @@ cmd_adopt() {
       echo "skipped $s (not present in $STACK_ROOT)"
     fi
   done <<<"$listing"
+  run_completed
 }
 
 main() {

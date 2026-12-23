@@ -11,7 +11,7 @@ STATE_DIR/               0711  others may pass through, not list
   repo/                  0700  clone of the stacks repo
   backups/               0700  files saved before each sync
     <stack>/             0700
-  inflight/              0700  markers of running or interrupted file syncs
+  inflight/              0700  markers of file syncs that are not confirmed
   tmp.*                  0700  exports of a running or killed file sync
   gitmops.lock           0600  run lock
 ```
@@ -31,7 +31,7 @@ form as invalid.
 | Field | Meaning |
 | --- | --- |
 | `stack` | stack name |
-| `status` | `ok`, `failed`, `rolled_back`, `invalid`, `pull_failed`, `skipped`, `held`, `orphan` |
+| `status` | missing for a new stack that was never deployed, otherwise `ok`, `failed`, `rolled_back`, `invalid`, `pull_failed`, `skipped`, `held`, `orphan` |
 | `tree` | tree hash of the last successfully deployed state. It stays the running state while a newer tree fails. |
 | `commit` | commit of that deployment |
 | `time` | when `status` last changed |
@@ -69,6 +69,8 @@ form as invalid.
   and when the tree in Git equals the deployed tree again.
 - Monitoring reports a stack as pending when it is older than a threshold. A
   value in the future (more than 60 s ahead) is invalid, not "fresh".
+- For a new stack the file holds only `stack` and `pending_since`. It is removed
+  if the stack leaves the repo before it was ever deployed.
 
 `held` and its tree hash are defined together with `rollback` and `unhold`.
 
@@ -79,10 +81,30 @@ form as invalid.
 | `status` | `ok` or `fetch_failed` |
 | `head` | HEAD of the local clone |
 | `time` | the last attempt, successful or not |
-| `last_ok` | the last successful fetch and fast-forward |
+| `last_ok` | the last `run` or `adopt` that got to its end |
 
-`last_ok` is only ever set to the current time by a successful run and is kept
-unchanged while fetches fail. It is missing until the first success. Monitoring
-uses `last_ok`, not `time`, for the stale-run check, so a streak of failed
-fetches cannot look like a fresh run. A file written before `last_ok` existed
-counts `time` as `last_ok` while `status` is `ok`.
+`last_ok` is set at the end of a run and kept unchanged by a run that fails to
+fetch or aborts later. A run counts as completed even if stacks failed: they
+have their own status. The field is missing until the first success. `status`
+`ok` only says that the fetch worked. Monitoring uses `last_ok`, not `time`, for
+the stale-run check, so neither failed fetches nor aborted runs look fresh.
+
+## `backups/` and `inflight/`
+
+Before a stack's `container.conf` is overwritten, it is copied to
+`backups/<stack>/<time>/container.conf`, with the deployed tree hash in `tree`
+beside it. A backup whose `tree` file is missing or empty is incomplete and is
+removed by the next sync; deleting a backup starts with that file. The marker `inflight/<stack>` names that backup until
+the attempt has ended:
+
+- **Confirmed** (the deployment succeeded and its state is written): the marker
+  goes, and older backups are pruned to `BACKUP_KEEP`.
+- **Reverted** (the sync failed, or the attempt ended before a restart): the
+  saved files and their links are put back, marker and backup go. If only a link
+  cannot be restored, that is reported as an error of its own.
+- **Neither** (killed, or a failed deployment): the marker stays. The next sync
+  of the stack puts the saved files back first, so unconfirmed files never
+  become a backup. `gitmops adopt` skips a stack with a marker.
+
+`gitmops run` removes `tmp.*` directories left by killed syncs once it holds the
+run lock.
