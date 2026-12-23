@@ -103,8 +103,10 @@ compose() {
   run docker compose -f docker-compose.yml up -d
   [ "$status" -eq 7 ]
   cd "$BATS_TEST_DIRNAME"
-  ! grep -q '^container.conf ' "$DOCKER_LOG"
-  ! grep -q '^\. ' "$DOCKER_LOG"
+  # (a plain "! grep" would not do: errexit ignores a negated command)
+  [ -s "$DOCKER_LOG" ]
+  [ "$(grep -c '^container.conf ' "$DOCKER_LOG")" -eq 0 ]
+  [ "$(grep -c '^\. ' "$DOCKER_LOG")" -eq 0 ]
 }
 
 @test "a malformed -f call is logged too" {
