@@ -146,3 +146,11 @@ compose() {
   run compose app up -d
   [ "$status" -eq 99 ]
 }
+
+@test "docker ps without compose is stack -" {
+  echo "app /srv/docker/app" >"$DOCKER_MOCK_DIR/-.ps.out"
+  run docker ps -a
+  [ "$status" -eq 0 ]
+  [ "$output" = "app /srv/docker/app" ]
+  grep -qx -- '- ps -a' "$DOCKER_LOG"
+}

@@ -32,7 +32,10 @@ nothing to override, commit an empty `production.yml`.
 Compose runs with `/srv/docker/<stack>` as the project directory, so relative
 paths such as `./data` start there. The project always gets the name of the stack
 without dots. A `name:` in the Compose files or `COMPOSE_PROJECT_NAME` is ignored,
-and two stacks whose names differ only in dots are refused.
+and two stacks whose names differ only in dots are refused. So is a deployment if
+the host has containers, running or stopped, that were started from the stack's
+directory under another project name, or from another directory under the
+stack's project name: take those down by hand once.
 Everything in `container.conf/` on the host that is not in the repository is
 deleted by a deployment. Keep secrets in `secrets.env` next to it.
 

@@ -804,6 +804,33 @@ dc() {
     -f "$dir/container.conf/docker-compose.yml" -f "$dir/container.conf/production.yml" "$@" </dev/null 9>&-
 }
 
+# Print why the containers on this host rule out a deployment, nothing if they do
+# not. gitmops only knows its own project names, but a stack started by hand may
+# run under another one ("adopt" does not look). Then "down" would miss the
+# running containers, or hit those of another directory. Fails if docker does.
+foreign_project() {
+  local name dir out project wd
+  name=$(project_name "$1")
+  dir=$(realpath -m -- "$(stack_dir "$1")") || return 1
+  out=$(docker ps -a --filter label=com.docker.compose.project \
+    --format '{{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.project.working_dir"}}' \
+    </dev/null 2>/dev/null 9>&-) || return 1
+  # A project name has no spaces, a path may.
+  while read -r project wd; do
+    # No directory recorded: nothing to compare.
+    [[ -n $wd ]] || continue
+    wd=$(realpath -m -- "$wd") || return 1
+    if [[ $wd == "$dir" || $wd == "$dir/container.conf" ]]; then
+      [[ $project != "$name" ]] || continue
+      echo "containers of this stack belong to compose project $project instead of $name, take them down once with: docker compose -p $project down"
+      return 0
+    elif [[ $project == "$name" ]]; then
+      echo "compose project $name on this host belongs to $wd"
+      return 0
+    fi
+  done <<<"$out"
+}
+
 # Every stack needs a production.yml, so that a lost one is noticed and not
 # deployed without its settings. An empty file is fine for compose.
 PRODUCTION_HINT="container.conf/production.yml is missing in the repo; if there is nothing to override, commit an empty file"
@@ -873,6 +900,15 @@ deploy_stack() {
   if ! out=$(dc "$stack" pull --quiet 2>&1); then
     revert_stack_files "$stack" || true
     fail_stack "$stack" pull_failed "$commit" "nothing restarted: $(last_lines "$out")"
+    return 0
+  fi
+  # Right before "down", and after the pull has shown that docker answers.
+  if ! out=$(foreign_project "$stack"); then
+    out="cannot list the containers on this host"
+  fi
+  if [[ -n $out ]]; then
+    revert_stack_files "$stack" || true
+    fail_stack "$stack" invalid "$commit" "nothing restarted: $out"
     return 0
   fi
   # From here on the stack is touched. The marker stays after a failure, so the
@@ -1006,9 +1042,15 @@ cmd_run() {
           orphan | invalid | pull_failed | sync_failed)
             # Putting the files back may have left out a link. Then a start by
             # hand would read the wrong .env: not fine.
-            if [[ $st != orphan ]] && ! { ensure_link "$(stack_dir "$s")" .env &&
+            if ! { ensure_link "$(stack_dir "$s")" .env &&
               ensure_link "$(stack_dir "$s")" docker-compose.yml; }; then
+              # It is in the repo again, so it cannot stay an orphan.
+              if [[ $st == orphan ]]; then
+                st=sync_failed
+                state_set_status "$s" "$st"
+              fi
               log "error: stack=$s status=$st kept, a link in the stack directory is wrong"
+              failures=$((failures + 1))
               continue
             fi
             state_set_status "$s" ok
@@ -1043,22 +1085,25 @@ cmd_run() {
       deploy_stack "$s"
     done
   fi
-  ((failures == 0)) || die "$failures stack(s) could not be deployed"
+  ((failures == 0)) || die "$failures stack(s) could not be deployed or have a wrong link"
   run_completed
 }
 
 cmd_dry_run() {
-  local s act lines
+  local s act lines other
   need_repo
   lines=$(plan)
   while IFS=$'\t' read -r s act; do
     [[ -n $s ]] || continue
     case $act in
       new | changed)
-        if has_production "$s"; then
-          echo "$s: would deploy ($act)"
-        else
+        other=$(same_project "$s")
+        if ! has_production "$s"; then
           echo "$s: would not deploy ($act), $PRODUCTION_HINT"
+        elif [[ -n $other ]]; then
+          echo "$s: would not deploy ($act), stack $other has the same compose project name, rename one of them"
+        else
+          echo "$s: would deploy ($act)"
         fi
         ;;
       failed) echo "$s: failed before, would not retry until it changes in the repo" ;;

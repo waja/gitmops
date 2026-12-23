@@ -56,7 +56,7 @@ change() {
   echo 'WAIT_TIMEOUT=7' >>"$T/gitmops.conf"
   COMPOSE_PROJECT_NAME=other gm run
   p="app compose --project-directory $d -p app -f $d/container.conf/docker-compose.yml -f $d/container.conf/production.yml"
-  [ "$(grep -v 'compose version$' "$DOCKER_LOG")" = "$p config -q
+  [ "$(grep -v -e 'compose version$' -e '^- ps ' "$DOCKER_LOG")" = "$p config -q
 $p pull --quiet
 $p down --remove-orphans
 $p up -d --wait --wait-timeout 7" ]
@@ -190,6 +190,91 @@ HOOK
   run gm run
   [ "$(field app.one status)" = orphan ]
   [ -z "$(calls appone)" ]
+}
+
+@test "containers of this stack under another project name are not left running unnoticed" {
+  deployed app
+  change app v2
+  # started by hand in the stack directory with -p, or without it in container.conf
+  for wd in "$STACK_ROOT/app" "$STACK_ROOT/app/container.conf"; do
+    : >"$DOCKER_LOG"
+    # its own project next to it changes nothing: "down" would leave the other one
+    printf '%s\n' "app $STACK_ROOT/app" "db $STACK_ROOT/db" "old $wd" >"$DOCKER_MOCK_DIR/-.ps.out"
+    run gm run
+    [ "$status" -eq 1 ]
+    [[ $output == *"stack app: invalid: nothing restarted: containers of this stack belong to compose project old instead of app"*"docker compose -p old down"* ]]
+    [ "$(calls)" = "app:config app:pull" ]
+    [ "$(live app)" = v1 ]
+    [ "$(field app restarting_since)" = none ]
+  done
+  # taken down by hand: the next run deploys
+  echo "db $STACK_ROOT/db" >"$DOCKER_MOCK_DIR/-.ps.out"
+  gm run
+  [ "$(field app status)" = ok ]
+  [ "$(live app)" = v2 ]
+}
+
+@test "a stack adopted while it runs under another project name is not deployed next to it" {
+  add_stack app v1
+  commit_push v1
+  mkdir -p "$STACK_ROOT/app/container.conf"
+  cp "$WORK"/hosts/host01/app/container.conf/* "$STACK_ROOT/app/container.conf/"
+  # the containers were started by hand as project "old"
+  echo "old $STACK_ROOT/app" >"$DOCKER_MOCK_DIR/-.ps.out"
+  gm adopt
+  adopted=$(field app tree)
+  [ "$adopted" = "$(tree app)" ]
+  change app v2
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"containers of this stack belong to compose project old instead of app"* ]]
+  # neither "down" nor "up", and v2 is not recorded as deployed
+  [ "$(calls)" = "app:config app:pull" ]
+  [ "$(field app status)" = invalid ]
+  [ "$(field app tree)" = "$adopted" ]
+  [ "$(live app)" = v1 ]
+  # once "old" is taken down, v2 is deployed under the stack's name
+  : >"$DOCKER_MOCK_DIR/-.ps.out"
+  gm run
+  [ "$(field app status)" = ok ]
+  [ "$(field app tree)" = "$(tree app)" ]
+  [ "$(live app)" = v2 ]
+}
+
+@test "a project of another directory with the stack's project name is never taken down" {
+  deployed app
+  change app v2
+  echo "app /opt/some where/app" >"$DOCKER_MOCK_DIR/-.ps.out"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack app: invalid: nothing restarted: compose project app on this host belongs to /opt/some where/app"* ]]
+  [ "$(calls)" = "app:config app:pull" ]
+  [ "$(live app)" = v1 ]
+}
+
+@test "the stack's own running containers do not stop a deployment" {
+  deployed app
+  change app v2
+  ln -s "$STACK_ROOT" "$T/link"
+  # also through a link, or without a recorded directory
+  printf '%s\n' "app $T/link/app" "app $STACK_ROOT/app/container.conf" "app " \
+    >"$DOCKER_MOCK_DIR/-.ps.out"
+  gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(field app status)" = ok ]
+}
+
+@test "nothing is restarted when the running containers cannot be listed" {
+  deployed app
+  change app v2
+  docker_script - ps 1 0
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"nothing restarted: cannot list the containers on this host"* ]]
+  [ "$(calls)" = "app:config app:pull" ]
+  [ "$(live app)" = v1 ]
+  gm run
+  [ "$(field app status)" = ok ]
 }
 
 @test "a failed pull restarts nothing, restores the files and is tried again" {
@@ -431,6 +516,27 @@ HOOK
   [ -L "$STACK_ROOT/app/docker-compose.yml" ]
 }
 
+@test "an orphan that returns with a wrong link is sync_failed, not ok" {
+  deployed app
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  echo mine >"$STACK_ROOT/app/docker-compose.yml"
+  git -C "$WORK" rm -rq hosts/host01/app
+  commit_push "remove app"
+  gm run
+  [ "$(field app status)" = orphan ]
+  before=$(field _repo last_ok)
+  change app v1
+  sleep 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(field app status)" = sync_failed ]
+  [ "$(field _repo last_ok)" = "$before" ]
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  gm run
+  [ "$(field app status)" = ok ]
+  [ -L "$STACK_ROOT/app/docker-compose.yml" ]
+}
+
 @test "one failing stack does not stop the others, but the run is not a successful one" {
   deployed app db
   jq '.last_ok = "2026-01-01T00:00:00Z"' "$STATE_DIR/state/_repo.json" >"$T/r.json"
@@ -459,7 +565,7 @@ if flock -n "$STATE_DIR/gitmops.lock" true; then echo free; else echo held; fi >
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   gm run
-  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 9 held" ]
+  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 11 held" ]
   flock -n "$STATE_DIR/gitmops.lock" true
 }
 
@@ -526,6 +632,18 @@ FAKE
   gm dry-run
   [ "$(snapshot)" = "$before" ]
   [ ! -s "$DOCKER_LOG" ]
+}
+
+@test "dry-run shows a clash of project names" {
+  deployed db
+  add_stack app.one
+  change appone v1
+  git -C "$STATE_DIR/repo" pull -q
+  run gm dry-run
+  [ "$status" -eq 0 ]
+  [[ $output == *"app.one: would not deploy (new), stack appone has the same compose project name"* ]]
+  [[ $output == *"appone: would not deploy (new), stack app.one has the same compose project name"* ]]
+  [[ $output == *"db: unchanged"* ]]
 }
 
 @test "a bad WAIT_TIMEOUT is refused" {

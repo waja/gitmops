@@ -52,8 +52,8 @@ than `--max-age`. A failed fetch alone is a WARNING. A stack whose failed tree i
 not tried again does not make a run stale, it is reported per stack.
 
 `rolled_back`, `skipped`, `held` and `ack` belong to parts of gitmops that are not
-implemented yet. The plugin knows them already. A new stack that was never deployed has no
-`status`, only `pending_since`.
+implemented yet. The plugin knows them already. A new stack that no deployment was
+tried for yet has no `status`, only `pending_since`.
 
 Perfdata: `last_run_age` is the age of the last attempt, `last_ok_age` the age
 of the last successful run (with the CRITICAL threshold). `last_ok_age` is

@@ -86,12 +86,16 @@ form as invalid.
 
 | Step that fails | Status | Host |
 | --- | --- | --- |
-| no `production.yml` in the repo, two stacks with the same project name, `config` | `invalid` | previous files, nothing restarted |
+| no `production.yml` in the repo, two stacks with the same project name, `config`, existing containers under another project name or from another directory | `invalid` | previous files, nothing restarted |
 | copying the files or a link | `sync_failed` | previous files, nothing restarted |
 | `pull` | `pull_failed` | previous files, nothing restarted |
 | `down`, `up --wait` | `failed` | new files, the stack may be down (no rollback yet) |
 
-`gitmops run` exits with 1 if a deployment failed in that run. If the tree goes
+If putting the previous files back fails too, `container.conf/` may be inconsistent.
+The marker then stays, and the next sync restores the files first.
+
+`gitmops run` exits with 1 if a deployment failed in that run or a wrong link keeps
+a stack from being `ok` again. If the tree goes
 back to the deployed one after `invalid`, `pull_failed` or `sync_failed`, the
 status is `ok` again without a restart, unless `restarting_since` is set or a link
 in the stack directory is wrong.

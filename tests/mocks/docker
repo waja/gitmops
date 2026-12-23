@@ -11,7 +11,8 @@
 #   <subcommand>           the same for every stack, used if there is no per-stack file
 # Each call consumes the first line; the last line stays and repeats. Without a
 # file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
-# Anything but "docker compose ..." fails with 99 so unexpected calls are loud, and
+# "docker ps" (without compose) counts as stack "-", subcommand "ps": -.ps, -.ps.out.
+# Anything else but "docker compose ..." fails with 99 so unexpected calls are loud, and
 # so does a script file with something other than 0-255 in it.
 # Not safe for parallel calls (the scripts are consumed without a lock); gitmops
 # calls docker one command at a time.
@@ -67,6 +68,9 @@ if [[ ${1:-} == compose ]]; then
     esac
   done
   [[ -n $stack ]] || stack=${PWD##*/}
+elif [[ ${1:-} == ps ]]; then
+  stack=-
+  sub="ps"
 fi
 
 echo "${stack:--} $all_args" >>"$DOCKER_LOG"
