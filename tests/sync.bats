@@ -12,6 +12,11 @@ prepare() {
   gmfn sync_repo
 }
 
+# synced STACK: a sync whose deployment then succeeded
+synced() {
+  gmfn sync_stack_files "$1" && gmfn confirm_stack_files "$1"
+}
+
 @test "container.conf is copied and the two links are created" {
   prepare
   run gmfn sync_stack_files app
@@ -34,33 +39,33 @@ prepare() {
   echo keep >"$STACK_ROOT/other/container.conf/x"
   chmod 640 "$STACK_ROOT/app/secrets.env"
   before=$(cd "$STACK_ROOT" && find app/data app/secrets.env app/notes.txt other -printf '%p %s %m %T@\n' | sort)
-  gmfn sync_stack_files app
+  synced app
   after=$(cd "$STACK_ROOT" && find app/data app/secrets.env app/notes.txt other -printf '%p %s %m %T@\n' | sort)
   [ "$before" = "$after" ]
 }
 
 @test "a second sync with new content replaces files and removes stale ones" {
   prepare
-  gmfn sync_stack_files app
+  synced app
   echo stale >"$STACK_ROOT/app/container.conf/stale.yml"
   add_stack app v2
   commit_push v2
   gmfn sync_repo
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
   [ ! -e "$STACK_ROOT/app/container.conf/stale.yml" ]
 }
 
 @test "the files are backed up before they are replaced" {
   prepare
-  run gmfn sync_stack_files app
+  synced app
   [ ! -d "$STATE_DIR/backups/app" ]
   gmfn state_write app ok treeone commitone
   echo stale >"$STACK_ROOT/app/container.conf/stale.yml"
   add_stack app v2
   commit_push v2
   gmfn sync_repo
-  gmfn sync_stack_files app
+  synced app
   [ "$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]
   b=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1)
   [ "$(cat "$b/container.conf/docker-compose.yml")" = v1 ]
@@ -72,12 +77,12 @@ prepare() {
 @test "only the newest BACKUP_KEEP backups are kept" {
   echo 'BACKUP_KEEP=2' >>"$T/gitmops.conf"
   prepare
-  gmfn sync_stack_files app
+  synced app
   for v in v2 v3 v4 v5; do
     add_stack app $v
     commit_push $v
     gmfn sync_repo
-    gmfn sync_stack_files app
+    synced app
   done
   [ "$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2 ]
   newest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | tail -n1)
@@ -94,7 +99,7 @@ prepare() {
 @test "the files come from the committed tree, not the working copy" {
   prepare
   echo tampered >"$STATE_DIR/repo/hosts/host01/app/container.conf/docker-compose.yml"
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
 }
 
@@ -103,7 +108,7 @@ prepare() {
   ln -s /etc/passwd "$WORK/hosts/host01/app/container.conf/evil"
   commit_push evil
   gmfn sync_repo
-  gmfn sync_stack_files app
+  synced app
   [ ! -e "$STACK_ROOT/app/container.conf/evil" ]
   [ ! -L "$STACK_ROOT/app/container.conf/evil" ]
 }
@@ -128,7 +133,7 @@ prepare() {
   prepare
   mkdir -p "$STACK_ROOT/app"
   ln -s somewhere-else "$STACK_ROOT/app/.env"
-  gmfn sync_stack_files app
+  synced app
   [ "$(readlink "$STACK_ROOT/app/.env")" = container.conf/.env ]
   rm "$STACK_ROOT/app/docker-compose.yml"
   echo local >"$STACK_ROOT/app/docker-compose.yml"
@@ -199,7 +204,7 @@ FAKE
 
 @test "a failed rsync puts the previous files back" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
@@ -223,7 +228,7 @@ FAKE
 
 @test "a symlinked backups directory is refused and nothing is written through it" {
   prepare
-  gmfn sync_stack_files app
+  synced app
   mkdir -p "$T/elsewhere"
   mkdir -p "$STATE_DIR"
   ln -s "$T/elsewhere" "$STATE_DIR/backups"
@@ -236,7 +241,7 @@ FAKE
 
 @test "a link whose file left the repo is removed, foreign links stay" {
   prepare
-  gmfn sync_stack_files app
+  synced app
   git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
   commit_push "drop env"
   gmfn sync_repo
@@ -255,7 +260,7 @@ FAKE
 
 @test "a failed restore is reported as such, not as restored" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
@@ -312,7 +317,7 @@ backup_count() {
   for mode in copy tree; do
     rm -rf "$STACK_ROOT/app" "$STATE_DIR" "$T/fakebin"
     prepare v1
-    gmfn sync_stack_files app
+    synced app
     add_stack app v2
     commit_push v2
     gmfn sync_repo
@@ -332,12 +337,12 @@ backup_count() {
 @test "older backups survive a failed sync and a failed restore" {
   echo 'BACKUP_KEEP=2' >>"$T/gitmops.conf"
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   for v in v2 v3; do
     add_stack app $v
     commit_push $v
     gmfn sync_repo
-    gmfn sync_stack_files app
+    synced app
   done
   [ "$(backup_count)" -eq 2 ]
   old=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | head -n1)
@@ -347,17 +352,20 @@ backup_count() {
   break_rsync
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
-  # the new backup is there, nothing was pruned
-  [ "$(backup_count)" -eq 3 ]
+  # the files are restored, so the new backup is gone again; nothing was pruned
+  [ "$(backup_count)" -eq 2 ]
   [ -d "$old" ]
-  BREAK_RESTORE=1 run gmfn sync_stack_files app
-  [ "$status" -ne 0 ]
-  [ -d "$old" ]
-  [ "$(backup_count)" -eq 4 ]
-  # a successful sync prunes down to BACKUP_KEEP again
+  # a failed restore keeps the new backup, a second one is never made
+  for _ in 1 2 3; do
+    BREAK_RESTORE=1 run gmfn sync_stack_files app
+    [ "$status" -ne 0 ]
+    [ -d "$old" ]
+    [ "$(backup_count)" -eq 3 ]
+  done
+  # a confirmed sync prunes down to BACKUP_KEEP again
   export PATH=${PATH#"$T/fakebin:"}
   rm -rf "$T/fakebin"
-  gmfn sync_stack_files app
+  synced app
   [ "$(backup_count)" -eq 2 ]
   [ ! -d "$old" ]
 }
@@ -418,7 +426,7 @@ backup_count() {
 @test "a dangling link that cannot be removed fails the sync" {
   [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
   prepare
-  gmfn sync_stack_files app
+  synced app
   # the setup sync logged "files synced"; only the failing one is checked
   : >"$LOGGER_LOG"
   git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
@@ -439,7 +447,7 @@ backup_count() {
 @test "a wrong link that cannot be replaced fails the sync" {
   [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
   prepare
-  gmfn sync_stack_files app
+  synced app
   : >"$LOGGER_LOG"
   # both links were valid; now docker-compose.yml points elsewhere
   rm "$STACK_ROOT/app/docker-compose.yml"
@@ -463,12 +471,12 @@ backup_count() {
 prepare_two_backups() {
   echo 'BACKUP_KEEP=2' >>"$T/gitmops.conf"
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   for v in v2 v3; do
     add_stack app $v
     commit_push $v
     gmfn sync_repo
-    gmfn sync_stack_files app
+    synced app
   done
   [ "$(backup_count)" -eq 2 ]
   add_stack app v4
@@ -476,48 +484,28 @@ prepare_two_backups() {
   gmfn sync_repo
 }
 
-@test "a link failure after a successful rsync keeps the older backups" {
-  [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
+@test "a link failure after a successful rsync puts the files back and adds no backup" {
   prepare_two_backups
-  # the new backup makes three; the link below cannot be replaced
-  rm "$STACK_ROOT/app/docker-compose.yml"
-  ln -s somewhere-else "$STACK_ROOT/app/docker-compose.yml"
-  chmod 555 "$STACK_ROOT/app"
-  run gmfn sync_stack_files app
-  chmod 755 "$STACK_ROOT/app"
-  [ "$status" -ne 0 ]
-  [[ $output == *"cannot replace link"* ]]
-  [ "$(backup_count)" -eq 3 ]
-  # the files themselves were synced and the marker is gone
-  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v4 ]
-  [ ! -e "$STATE_DIR/inflight/app" ]
-  # the previous files are in the backup of this run
-  newest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | tail -n1)
-  [ "$(cat "$newest/container.conf/docker-compose.yml")" = v3 ]
-  # the next run restores nothing and fails again while the link is wrong
-  chmod 555 "$STACK_ROOT/app"
-  run gmfn sync_stack_files app
-  chmod 755 "$STACK_ROOT/app"
-  [ "$status" -ne 0 ]
-  [[ $output == *"cannot replace link"* ]]
-  [[ $output != *"did not finish"* ]]
-  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v4 ]
-  # nothing is pruned, so the v3 backup is still there
-  [ "$(cat "$newest/container.conf/docker-compose.yml")" = v3 ]
-  [ "$(backup_count)" -eq 4 ]
-  # once the link problem is gone the next sync prunes
-  rm "$STACK_ROOT/app/docker-compose.yml"
-  gmfn sync_stack_files app
-  [ "$(backup_count)" -eq 2 ]
-}
-
-@test "a refused .env link also keeps the older backups" {
-  prepare_two_backups
+  before=$(ls "$STATE_DIR/backups/app")
   rm "$STACK_ROOT/app/.env"
   echo local >"$STACK_ROOT/app/.env"
-  run gmfn sync_stack_files app
-  [ "$status" -ne 0 ]
-  [ "$(backup_count)" -eq 3 ]
+  : >"$LOGGER_LOG"
+  for _ in 1 2 3; do
+    run gmfn sync_stack_files app
+    [ "$status" -ne 0 ]
+    [[ $output == *"exists and is not a symlink"* ]]
+    [[ $output == *"previous files restored"* ]]
+    [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v3 ]
+    [ "$(ls "$STATE_DIR/backups/app")" = "$before" ]
+    [ ! -e "$STATE_DIR/inflight/app" ]
+  done
+  [ "$(cat "$STACK_ROOT/app/.env")" = local ]
+  no_sync_logged
+  # once the link problem is gone the sync works
+  rm "$STACK_ROOT/app/.env"
+  synced app
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v4 ]
+  [ "$(backup_count)" -eq 2 ]
 }
 
 # A fake rsync that stops the sync call half way, as a kill or a power loss
@@ -546,7 +534,7 @@ stop_interrupting() {
 
 @test "an interrupted sync is detected and the saved files are put back first" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   gmfn state_write app ok treeone commitone
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
@@ -564,6 +552,7 @@ stop_interrupting() {
   [[ $output == *"earlier file sync did not finish"* ]]
   [[ $output == *"interrupted sync restored"* ]]
   grep -q "stack=app commit=$(git -C "$WORK" rev-parse --short=7 HEAD) interrupted file sync restored" "$LOGGER_LOG"
+  gmfn confirm_stack_files app
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
   [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
   [ ! -e "$STATE_DIR/inflight/app" ]
@@ -575,7 +564,7 @@ stop_interrupting() {
 
 @test "an interrupted sync recovery also applies when the repo changed meanwhile" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
@@ -607,7 +596,7 @@ stop_interrupting() {
 
 @test "when the recovery fails the sync stops and the marker stays" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
@@ -628,7 +617,7 @@ stop_interrupting() {
 
 @test "a marker pointing to no usable backup refuses the sync" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   mkdir -p "$STATE_DIR/inflight"
   printf '%s\0' /etc "$(realpath "$STACK_ROOT/app")" >"$STATE_DIR/inflight/app"
   run gmfn sync_stack_files app
@@ -646,7 +635,7 @@ stop_interrupting() {
 
 @test "a symlinked marker or inflight directory is refused" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   mkdir "$T/elsewhere"
   # the first sync created a real inflight directory; swap it for a link
   rm -rf "$STATE_DIR/inflight"
@@ -666,19 +655,19 @@ stop_interrupting() {
 
 @test "a backup cut short before the sync is cleaned up on the next run" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   mkdir -p "$STATE_DIR/backups/app/20990101T000000.1/container.conf"
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
-  gmfn sync_stack_files app
+  synced app
   [ ! -e "$STATE_DIR/backups/app/20990101T000000.1" ]
   [ "$(backup_count)" -eq 1 ]
 }
 
-@test "a successful sync leaves no marker" {
+@test "a confirmed sync leaves no marker" {
   prepare
-  gmfn sync_stack_files app
+  synced app
   [ ! -e "$STATE_DIR/inflight/app" ]
 }
 
@@ -686,7 +675,7 @@ stop_interrupting() {
   g=$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -n1)
   [ -n "$g" ] || skip "needs a second group"
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   chgrp "$g" "$STACK_ROOT/app/container.conf/.env"
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
@@ -702,7 +691,7 @@ stop_interrupting() {
   g=$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -n1)
   [ -n "$g" ] || skip "needs a second group"
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   chgrp "$g" "$STACK_ROOT/app/container.conf/.env"
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
@@ -711,14 +700,14 @@ stop_interrupting() {
   DROP_ENV=1 run gmfn sync_stack_files app
   [ ! -e "$STACK_ROOT/app/container.conf/.env" ]
   stop_interrupting
-  gmfn sync_stack_files app
+  synced app
   [ "$(stat -c %g "$STACK_ROOT/app/container.conf/.env")" = "$g" ]
 }
 
 @test "the restore does not strip owner and group" {
   # as an ordinary user a chown cannot be shown, so look at what is asked of rsync
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
@@ -746,29 +735,31 @@ sync_in_if() {
     "$BATS_TEST_DIRNAME/../bin/gitmops" "$T/gitmops.conf"
 }
 
-@test "an old backup that cannot be removed fails the sync" {
+@test "an old backup that cannot be removed is reported but does not fail the confirmation" {
   [ "$EUID" -ne 0 ] || skip "root ignores directory permissions"
   prepare_two_backups
-  : >"$LOGGER_LOG"
   oldest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | head -n1)
+  gmfn sync_stack_files app
   chmod 500 "$oldest/container.conf"
-  run sync_in_if
+  run gmfn confirm_stack_files app
   chmod 700 "$oldest/container.conf"
+  [ "$status" -eq 0 ]
   [[ $output == *"cannot remove old backup $oldest"* ]]
-  [[ $output == *"RESULT=failed"* ]]
-  no_sync_logged
+  grep -q 'warning: stack=app old backups could not be removed' "$LOGGER_LOG"
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v4 ]
 }
 
 @test "archive attributes in the repo do not drop or change files" {
   prepare
-  gmfn sync_stack_files app
+  synced app
   printf '%s\n' 'docker-compose.yml export-ignore' '.env export-subst' \
     >"$WORK/hosts/host01/app/container.conf/.gitattributes"
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   echo 'KEY=$Format:%H$' >"$WORK/hosts/host01/app/container.conf/.env"
   commit_push "archive attributes"
   gmfn sync_repo
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
   [ "$(cat "$STACK_ROOT/app/container.conf/.env")" = 'KEY=$Format:%H$' ]
   [ -L "$STACK_ROOT/app/docker-compose.yml" ]
@@ -791,7 +782,7 @@ sync_in_if() {
 # prepare_interrupted: v1 deployed, the sync of v2 killed half way, marker present
 prepare_interrupted() {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
@@ -815,7 +806,7 @@ prepare_interrupted() {
     rm "$STATE_DIR/$parent"
     mv "$T/moved" "$STATE_DIR/$parent"
   done
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
 }
 
@@ -824,7 +815,7 @@ prepare_interrupted() {
   mkdir -p "$STACK_ROOT/app" "$STATE_DIR/inflight"
   echo SECRET=1 >"$STACK_ROOT/app/secrets.env"
   ln -s "$STACK_ROOT/app/secrets.env" "$STATE_DIR/inflight/app.new"
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/secrets.env")" = SECRET=1 ]
   # no temporary file stays behind
   [ "$(ls -A "$STATE_DIR/inflight")" = app.new ]
@@ -844,7 +835,7 @@ prepare_interrupted() {
   [ -s "$STATE_DIR/inflight/app" ]
   # back on the original disk the recovery works
   ln -sfn "$T/disk1" "$STACK_ROOT"
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
 }
 
@@ -878,7 +869,7 @@ prepare_interrupted() {
   echo v2 >"$WORK/hosts/host01/app/container.conf/.index"
   commit_push ".index files"
   gmfn sync_repo
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/container.conf/.index")" = v2 ]
 }
 
@@ -890,7 +881,7 @@ prepare_interrupted() {
   printf 'a\nb\n' >"$WORK/hosts/host01/app/container.conf/crlf.yml"
   commit_push "conversions"
   gmfn sync_repo
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/container.conf/ident.yml")" = 'id: $Id$' ]
   # eol=crlf would turn 4 bytes into 6
   [ "$(wc -c <"$STACK_ROOT/app/container.conf/crlf.yml")" -eq 4 ]
@@ -905,7 +896,7 @@ prepare_interrupted() {
   ln -s sub/deep/f "$WORK/hosts/host01/app/container.conf/inner-link"
   commit_push "tree"
   gmfn sync_repo
-  gmfn sync_stack_files app
+  synced app
   [ -x "$STACK_ROOT/app/container.conf/run.sh" ]
   [ ! -x "$STACK_ROOT/app/container.conf/docker-compose.yml" ]
   [ "$(cat "$STACK_ROOT/app/container.conf/sub/deep/f")" = x ]
@@ -921,7 +912,7 @@ add_gitlink() {
 
 @test "a gitlink as container.conf is refused and the deployed files stay" {
   prepare
-  gmfn sync_stack_files app
+  synced app
   git -C "$WORK" rm -rq --cached hosts/host01/app/container.conf
   rm -rf "$WORK/hosts/host01/app/container.conf"
   add_gitlink hosts/host01/app/container.conf
@@ -938,7 +929,7 @@ add_gitlink() {
 
 @test "a gitlink inside container.conf is refused as well" {
   prepare
-  gmfn sync_stack_files app
+  synced app
   add_gitlink hosts/host01/app/container.conf/vendor
   gmfn sync_repo
   run sync_in_if
@@ -988,7 +979,7 @@ add_gitlink() {
 
 @test "a listing that fails half way does not pass as a complete export" {
   prepare
-  gmfn sync_stack_files app
+  synced app
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
@@ -1014,7 +1005,7 @@ FAKE
   prepare
   mkdir -p "$STACK_ROOT/app/container.conf"
   : >"$STACK_ROOT/app/container.conf/"$'\n'
-  gmfn sync_stack_files app
+  synced app
   [ "$(backup_count)" -eq 1 ]
   b=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1)
   [ "$(find "$b/container.conf" -mindepth 1 -printf x)" = x ]
@@ -1022,7 +1013,7 @@ FAKE
 
 @test "a link whose target only differs by a trailing newline is replaced" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   rm "$STACK_ROOT/app/.env"
   ln -s $'container.conf/.env\n' "$STACK_ROOT/app/.env"
   run gmfn sync_stack_files app
@@ -1047,7 +1038,7 @@ FAKE
   STATE_DIR="$T/state"$'\n'"dir"
   printf 'STATE_DIR=%q\n' "$STATE_DIR" >>"$T/gitmops.conf"
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   echo v2 >"$WORK/hosts/host01/app/container.conf/docker-compose.yml"
   commit_push v2
   gmfn sync_repo
@@ -1059,6 +1050,7 @@ FAKE
   [ "$status" -eq 0 ]
   [[ $output == *"interrupted sync restored"* ]]
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+  gmfn confirm_stack_files app
   [ ! -e "$STATE_DIR/inflight/app" ]
 }
 
@@ -1081,7 +1073,7 @@ FAKE
 
 @test "a marker with a traversal path is refused, marker and files stay" {
   prepare v1
-  gmfn sync_stack_files app
+  synced app
   mkdir -p "$STATE_DIR/inflight"
   # complete backups, so that only the path itself can be the reason to refuse
   for d in backups/app/20240101T000000.1 backups/other/20240101T000000.1 backups; do
@@ -1119,7 +1111,7 @@ replaced_dir_is_refused() {
   cmp "$STATE_DIR/inflight/app" "$T/marker"
   rm -r "$STACK_ROOT/app/container.conf"
   mv "$T/original" "$STACK_ROOT/app/container.conf"
-  gmfn sync_stack_files app
+  synced app
   [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
   [ ! -e "$STATE_DIR/inflight/app" ]
 }
@@ -1148,7 +1140,7 @@ replaced_dir_is_refused() {
   [ ! -e "$STACK_ROOT/app" ]
   [ -s "$STATE_DIR/inflight/app" ]
   mv "$T/unmounted" "$STACK_ROOT/app"
-  gmfn sync_stack_files app
+  synced app
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
 }
 
@@ -1166,4 +1158,140 @@ replaced_dir_is_refused() {
   [[ $output == *"not the directory of the interrupted sync"* ]]
   [ -e "$STACK_ROOT/app/container.conf/partial" ]
   [ -s "$STATE_DIR/inflight/app" ]
+}
+
+# --- confirm and revert ----------------------------------------------------
+
+@test "repeated reverted attempts with BACKUP_KEEP=1 keep the working backup" {
+  echo 'BACKUP_KEEP=1' >>"$T/gitmops.conf"
+  prepare v1
+  synced app
+  gmfn state_write app ok treeone commitone
+  add_stack app v2
+  commit_push v2
+  gmfn sync_repo
+  synced app
+  gmfn state_write app ok treetwo committwo
+  before=$(ls "$STATE_DIR/backups/app")
+  add_stack app broken
+  commit_push broken
+  gmfn sync_repo
+  for _ in 1 2 3; do
+    gmfn sync_stack_files app
+    [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = broken ]
+    gmfn revert_stack_files app
+    [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+    [ "$(ls "$STATE_DIR/backups/app")" = "$before" ]
+    [ ! -e "$STATE_DIR/inflight/app" ]
+  done
+  [ "$(cat "$STATE_DIR/backups/app/$before/container.conf/docker-compose.yml")" = v1 ]
+  [ "$(cat "$STATE_DIR/backups/app/$before/tree")" = treeone ]
+}
+
+@test "an attempt that is neither confirmed nor reverted never becomes a backup" {
+  echo 'BACKUP_KEEP=1' >>"$T/gitmops.conf"
+  prepare v1
+  synced app
+  gmfn state_write app ok treeone commitone
+  for v in bad1 bad2 bad3; do
+    add_stack app $v
+    commit_push $v
+    gmfn sync_repo
+    gmfn sync_stack_files app
+    [ "$(backup_count)" -eq 1 ]
+    [ "$(cat "$STATE_DIR"/backups/app/*/container.conf/docker-compose.yml)" = v1 ]
+    [ "$(cat "$STATE_DIR"/backups/app/*/tree)" = treeone ]
+  done
+}
+
+@test "reverting the first sync leaves an empty container.conf and no links" {
+  prepare
+  gmfn sync_stack_files app
+  [ -L "$STACK_ROOT/app/.env" ]
+  gmfn revert_stack_files app
+  [ -z "$(ls -A "$STACK_ROOT/app/container.conf")" ]
+  [ ! -L "$STACK_ROOT/app/.env" ]
+  [ ! -L "$STACK_ROOT/app/docker-compose.yml" ]
+}
+
+@test "a revert brings back a link the new files did not need" {
+  prepare v1
+  synced app
+  git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
+  commit_push "drop env"
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  [ ! -L "$STACK_ROOT/app/.env" ]
+  gmfn revert_stack_files app
+  [ "$(cat "$STACK_ROOT/app/.env")" = KEY=value ]
+}
+
+@test "a kill between the recorded success and the confirmation does not go back" {
+  prepare v1
+  synced app
+  gmfn state_write app ok treeone commitone
+  add_stack app v2
+  commit_push v2
+  gmfn sync_repo
+  gmfn sync_stack_files app
+  gmfn state_write app ok treetwo "$(git -C "$WORK" rev-parse HEAD)"
+  # no confirm_stack_files here
+  add_stack app v3
+  commit_push v3
+  gmfn sync_repo
+  run gmfn sync_stack_files app
+  [ "$status" -eq 0 ]
+  [[ $output != *"restoring the saved files"* ]]
+  newest=$(find "$STATE_DIR/backups/app" -mindepth 1 -maxdepth 1 | LC_ALL=C sort | tail -n1)
+  [ "$(cat "$newest/container.conf/docker-compose.yml")" = v2 ]
+  [ "$(cat "$newest/tree")" = treetwo ]
+}
+
+@test "confirm and revert without a marker fail and change nothing" {
+  prepare
+  synced app
+  before=$(snapshot)
+  run gmfn confirm_stack_files app
+  [ "$status" -ne 0 ]
+  run gmfn revert_stack_files app
+  [ "$status" -ne 0 ]
+  [ "$(snapshot)" = "$before" ]
+}
+
+@test "a backup with an empty tree file counts as cut short" {
+  prepare v1
+  synced app
+  mkdir -p "$STATE_DIR/backups/app/20990101T000000.1/container.conf" "$STATE_DIR/inflight"
+  : >"$STATE_DIR/backups/app/20990101T000000.1/tree"
+  printf '%s\0' "$STATE_DIR/backups/app/20990101T000000.1" "$(realpath "$STACK_ROOT/app")" \
+    "$(git -C "$WORK" rev-parse HEAD)" "$(stat -c '%i:%W' "$STACK_ROOT/app/container.conf")" \
+    >"$STATE_DIR/inflight/app"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"no usable backup"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+  # without a marker it is removed
+  rm "$STATE_DIR/inflight/app"
+  synced app
+  [ ! -e "$STATE_DIR/backups/app/20990101T000000.1" ]
+}
+
+@test "run removes exports of killed syncs, but only those and only with the lock" {
+  add_stack app
+  commit_push app
+  host_has app
+  gm adopt >/dev/null
+  mkdir -p "$STATE_DIR/tmp.abc123/container.conf" "$STATE_DIR/tmp.keep" "$T/outside"
+  echo x >"$T/outside/file"
+  ln -s "$T/outside" "$STATE_DIR/tmp.link01"
+  exec 7>"$STATE_DIR/gitmops.lock"
+  flock -n 7
+  gm run
+  [ -d "$STATE_DIR/tmp.abc123" ]
+  exec 7>&-
+  gm run
+  [ ! -e "$STATE_DIR/tmp.abc123" ]
+  [ -d "$STATE_DIR/tmp.keep" ]
+  [ -L "$STATE_DIR/tmp.link01" ]
+  [ -e "$T/outside/file" ]
 }

@@ -64,10 +64,10 @@ adopted() {
   [ "$(mode "$STATE_DIR/gitmops.lock")" = 600 ]
 }
 
-@test "last_ok is the last successful fetch, time the last attempt" {
+@test "last_ok is the last completed run, time the last attempt" {
   adopted
   ok1=$(jq -r .last_ok "$STATE_DIR/state/_repo.json")
-  [ "$ok1" = "$(jq -r .time "$STATE_DIR/state/_repo.json")" ]
+  [ "$ok1" != null ]
   mv "$ORIGIN" "$T/origin.gone"
   sleep 1
   run gm run
@@ -154,4 +154,59 @@ FAKE
   cmp "$STATE_DIR/state/_repo.json" "$T/before.json"
   # no temporary file stays behind
   [ "$(ls -A "$STATE_DIR/state" | sort | tr '\n' ' ')" = "_repo.json app.json " ]
+}
+
+@test "a run that aborts after a successful fetch does not move last_ok" {
+  adopted
+  ok1=$(jq -r .last_ok "$STATE_DIR/state/_repo.json")
+  # the state directory is fine for the fetch, then a stack state cannot be read
+  echo '{broken' >"$STATE_DIR/state/app.json"
+  sleep 1
+  run gm run
+  [ "$status" -ne 0 ]
+  [ "$(jq -r .status "$STATE_DIR/state/_repo.json")" = ok ]
+  [ "$(jq -r .time "$STATE_DIR/state/_repo.json")" != "$ok1" ]
+  [ "$(jq -r .last_ok "$STATE_DIR/state/_repo.json")" = "$ok1" ]
+  # and the plugin goes CRITICAL for it once that is too long ago
+  rm "$STATE_DIR/state/app.json"
+  gmfn state_write app ok t c
+  jq '.last_ok = (now - 3600 | strftime("%Y-%m-%dT%H:%M:%SZ"))' "$STATE_DIR/state/_repo.json" >"$T/r.json"
+  mv "$T/r.json" "$STATE_DIR/state/_repo.json"
+  run "$BATS_TEST_DIRNAME/../bin/check_gitmops" -d "$STATE_DIR"
+  [ "$status" -eq 2 ]
+  [[ $output == *"last successful run 60 min ago"* ]]
+}
+
+@test "pending_since is set once for new and changed stacks and dropped when nothing waits" {
+  adopted
+  add_stack app v2
+  add_stack new
+  commit_push change
+  run gm run
+  p=$(jq -r .pending_since "$STATE_DIR/state/app.json")
+  [[ $p =~ ^20[0-9-]+T[0-9:]+Z$ ]]
+  [ "$(jq -r .status "$STATE_DIR/state/app.json")" = ok ]
+  [ "$(jq -c keys "$STATE_DIR/state/new.json")" = '["pending_since","stack"]' ]
+  [ "$(mode "$STATE_DIR/state/new.json")" = 644 ]
+  sleep 1
+  run gm run
+  [ "$(jq -r .pending_since "$STATE_DIR/state/app.json")" = "$p" ]
+  # the change is taken back and the new stack leaves the repo again
+  add_stack app
+  git -C "$WORK" rm -rqf hosts/host01/new
+  commit_push back
+  gm run
+  [ "$(jq 'has("pending_since")' "$STATE_DIR/state/app.json")" = false ]
+  [ ! -e "$STATE_DIR/state/new.json" ]
+}
+
+@test "a tree that already failed is not pending" {
+  adopted
+  add_stack app v2
+  commit_push v2
+  tree=$(git -C "$WORK" rev-parse HEAD:hosts/host01/app)
+  jq --arg t "$tree" '.status = "failed" | .failed_tree = $t' "$STATE_DIR/state/app.json" >"$T/a.json"
+  mv "$T/a.json" "$STATE_DIR/state/app.json"
+  run gm run
+  [ "$(jq 'has("pending_since")' "$STATE_DIR/state/app.json")" = false ]
 }
