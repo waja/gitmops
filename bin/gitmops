@@ -316,14 +316,22 @@ write_marker() {
   fi
 }
 
+# dir_identity DIR: inode and birth time. It tells a replaced directory at the same
+# path from the original. No device number: that may change with a reboot, and
+# recovery after a power loss must still work then. A birth time the file
+# system does not know is 0, then only the inode counts.
+dir_identity() {
+  stat -c '%i:%W' -- "$1"
+}
+
 # A marker in STATE_DIR/inflight/<stack> exists from the moment the files are
 # about to be overwritten until they are known to be complete or restored. If
 # it is still there, an earlier run was killed or lost power half way and
 # container.conf may be a mix of old and new files. Put the saved files back
 # before anything else; if that is not possible, refuse to continue.
-# The marker holds three NUL-terminated fields (paths may contain newlines): the
-# backup (or "none"), the resolved stack directory it belongs to and the commit
-# being synced (only used for the log).
+# The marker holds four NUL-terminated fields (paths may contain newlines): the
+# backup (or "none"), the resolved stack directory it belongs to, the commit
+# being synced (only used for the log) and the identity of container.conf.
 recover_interrupted_sync() {
   # restore_interrupted_files sets mcommit (dynamic scope) from the marker.
   local rc=0 mcommit=unknown
@@ -338,13 +346,13 @@ recover_interrupted_sync() {
 }
 
 restore_interrupted_files() {
-  local stack=$1 stack_dir=$2 marker=$3 saved="" dest="" src="" tmp=""
+  local stack=$1 stack_dir=$2 marker=$3 saved="" dest="" ident="" current="" src="" tmp=""
   echo "gitmops: stack $stack: an earlier file sync did not finish, restoring the saved files first" >&2
   if [[ -L $marker || ! -f $marker ]]; then
     echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
     return 1
   fi
-  if ! { IFS= read -r -d '' saved && IFS= read -r -d '' dest && { IFS= read -r -d '' mcommit || mcommit=unknown; }; } <"$marker"; then
+  if ! { IFS= read -r -d '' saved && IFS= read -r -d '' dest && { IFS= read -r -d '' mcommit || mcommit=unknown; } && { IFS= read -r -d '' ident || ident=""; }; } <"$marker"; then
     echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
     return 1
   fi
@@ -354,18 +362,29 @@ restore_interrupted_files() {
     echo "gitmops: sync marker $marker belongs to ${dest@Q}, not to the current $stack_dir, not touching stack $stack" >&2
     return 1
   fi
+  # The backup must be a direct child of the stack's backup directory: compare the
+  # parent, a prefix match would accept "..". The name starts with a digit, so
+  # it cannot be ".." itself.
+  if [[ $saved != none ]] &&
+    ! [[ ${saved%/*} == "$STATE_DIR/backups/$stack" && ${saved##*/} =~ ^[0-9][0-9T.]*$ && ! -L $saved &&
+      -d $saved/container.conf && ! -L $saved/container.conf && -f $saved/tree ]]; then
+    echo "gitmops: sync marker $marker points to no usable backup (${saved@Q}), not touching stack $stack" >&2
+    return 1
+  fi
+  # Same path, but other storage mounted there, none at all, or a directory made
+  # anew: these are not the files of the interrupted sync.
+  current=$(dir_identity "$stack_dir/container.conf" 2>/dev/null) || current=""
+  if [[ -z $ident || $current != "$ident" ]]; then
+    echo "gitmops: $stack_dir/container.conf is missing or not the directory of the interrupted sync, not touching stack $stack; check the mount and the files, then remove $marker to give up the restore" >&2
+    return 1
+  fi
   if [[ $saved == none ]]; then
     # The directory was empty before the interrupted sync.
     tmp=$(mktemp -d "$STATE_DIR/tmp.XXXXXX") || return 1
     src=$tmp
-  elif [[ $saved == "$STATE_DIR/backups/$stack/"* && ! -L $saved && -d $saved/container.conf &&
-    ! -L $saved/container.conf && -f $saved/tree && ${saved##*/} =~ ^[0-9T.]+$ ]]; then
-    src=$saved/container.conf
   else
-    echo "gitmops: sync marker $marker points to no usable backup (${saved@Q}), not touching stack $stack" >&2
-    return 1
+    src=$saved/container.conf
   fi
-  mkdir -p "$stack_dir/container.conf"
   if ! restore_files "$src" "$stack_dir/container.conf"; then
     [[ -z $tmp ]] || rm -rf -- "${tmp:?}"
     echo "gitmops: restoring stack $stack after the interrupted sync failed, $stack_dir/container.conf may be inconsistent" >&2
@@ -431,7 +450,7 @@ export_container_conf() {
 # marker, and the previous ones are in the newest backup. The caller must not
 # deploy after any error from here.
 sync_stack_files() {
-  local stack=$1 stack_dir stack_real tree commit tmp listing backup_root backup="" old_tree restore_src marker d rc=0
+  local stack=$1 stack_dir stack_real ident tree commit tmp listing backup_root backup="" old_tree restore_src marker d rc=0
   # rsync --delete runs below: never trust the caller with the name or the root.
   [[ $stack =~ $STACK_NAME_RE ]] || die "refusing to sync invalid stack name ${stack@Q}"
   [[ -n $STACK_ROOT && $STACK_ROOT == /* ]] || die "STACK_ROOT must be an absolute path"
@@ -483,7 +502,8 @@ sync_stack_files() {
   mkdir -p "$stack_dir/container.conf"
   # An unreadable directory must not pass as an empty one: no backup would be
   # made. "x" is printed for the first entry whatever its name, even "\n".
-  if ! listing=$(find "$stack_dir/container.conf" -mindepth 1 -maxdepth 1 -printf x -quit) || ! stack_real=$(realpath -- "$stack_dir"); then
+  if ! listing=$(find "$stack_dir/container.conf" -mindepth 1 -maxdepth 1 -printf x -quit) ||
+    ! stack_real=$(realpath -- "$stack_dir") || ! ident=$(dir_identity "$stack_dir/container.conf"); then
     rm -rf -- "${tmp:?}"
     echo "gitmops: cannot read $stack_dir/container.conf, not syncing stack $stack" >&2
     return 1
@@ -511,7 +531,7 @@ sync_stack_files() {
     fi
   fi
   # From here on container.conf may be half written until the marker is removed.
-  if ! write_marker "$marker" "${backup:-none}" "$stack_real" "$commit"; then
+  if ! write_marker "$marker" "${backup:-none}" "$stack_real" "$commit" "$ident"; then
     rm -rf -- "${tmp:?}"
     [[ -z $backup ]] || rm -rf -- "${backup:?}"
     echo "gitmops: cannot write the sync marker $marker, not syncing stack $stack" >&2

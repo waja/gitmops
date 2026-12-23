@@ -52,6 +52,12 @@ can mount host paths, publish ports and run privileged containers. Therefore:
   another disk). That is a deliberate choice: it is set in the root-owned
   config, which is trusted code anyway, and everything below it is checked.
   If it changes while an interrupted sync is pending, nothing is restored.
+  The same applies if `container.conf` was replaced at the same path (other
+  storage mounted, directory created anew) or is missing: the sync marker records
+  its inode and birth time. This is a check against accidents, with limits: on
+  file systems without birth times a reused inode number goes unnoticed, and so
+  does a block-level copy or snapshot of the same file system. File systems
+  whose inode numbers change on remount are refused although nothing was replaced.
 
 ## What counts as a vulnerability
 

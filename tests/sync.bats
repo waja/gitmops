@@ -596,7 +596,7 @@ stop_interrupting() {
   interrupt_rsync
   run gmfn sync_stack_files app
   [ "$status" -ne 0 ]
-  [ "$(tr '\0' '|' <"$STATE_DIR/inflight/app")" = "none|$(realpath "$STACK_ROOT/app")|$(git -C "$WORK" rev-parse HEAD)|" ]
+  [ "$(tr '\0' '|' <"$STATE_DIR/inflight/app")" = "none|$(realpath "$STACK_ROOT/app")|$(git -C "$WORK" rev-parse HEAD)|$(stat -c '%i:%W' "$STACK_ROOT/app/container.conf")|" ]
   stop_interrupting
   run gmfn sync_stack_files app
   [ "$status" -eq 0 ]
@@ -1077,4 +1077,93 @@ FAKE
   [ -d "$d/20240101T000000.1" ]
   [ ! -e "$d/20990101T000000.1" ]
   [ -d "$d/20990101T000000.2" ]
+}
+
+@test "a marker with a traversal path is refused, marker and files stay" {
+  prepare v1
+  gmfn sync_stack_files app
+  mkdir -p "$STATE_DIR/inflight"
+  # complete backups, so that only the path itself can be the reason to refuse
+  for d in backups/app/20240101T000000.1 backups/other/20240101T000000.1 backups; do
+    mkdir -p "$STATE_DIR/$d/container.conf"
+    echo foreign >"$STATE_DIR/$d/container.conf/docker-compose.yml"
+    echo treeone >"$STATE_DIR/$d/tree"
+  done
+  before=$(cd "$STACK_ROOT" && find app -printf '%p %i %s %m %T@ %l\n' | sort)
+  for path in ../other/20240101T000000.1 20240101T000000.1/../../other/20240101T000000.1 \
+    20240101T000000.1/../20240101T000000.1 ..; do
+    printf '%s\0' "$STATE_DIR/backups/app/$path" "$(realpath "$STACK_ROOT/app")" \
+      "$(git -C "$WORK" rev-parse HEAD)" "$(stat -c '%i:%W' "$STACK_ROOT/app/container.conf")" \
+      >"$STATE_DIR/inflight/app"
+    cp "$STATE_DIR/inflight/app" "$T/marker"
+    run gmfn sync_stack_files app
+    [ "$status" -ne 0 ]
+    [[ $output == *"no usable backup"* ]]
+    cmp "$STATE_DIR/inflight/app" "$T/marker"
+    [ "$(cd "$STACK_ROOT" && find app -printf '%p %i %s %m %T@ %l\n' | sort)" = "$before" ]
+  done
+}
+
+# replaced_dir_is_refused: container.conf is swapped at the same path (the original
+# is kept, so its inode cannot be reused), refused, and recovered once it is back.
+replaced_dir_is_refused() {
+  cp "$STATE_DIR/inflight/app" "$T/marker"
+  mv "$STACK_ROOT/app/container.conf" "$T/original"
+  mkdir "$STACK_ROOT/app/container.conf"
+  echo other >"$STACK_ROOT/app/container.conf/local.yml"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"not the directory of the interrupted sync"* ]]
+  [ "$(ls -A "$STACK_ROOT/app/container.conf")" = local.yml ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/local.yml")" = other ]
+  cmp "$STATE_DIR/inflight/app" "$T/marker"
+  rm -r "$STACK_ROOT/app/container.conf"
+  mv "$T/original" "$STACK_ROOT/app/container.conf"
+  gmfn sync_stack_files app
+  [ ! -e "$STACK_ROOT/app/container.conf/partial" ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+}
+
+@test "the recovery refuses a replaced container.conf at the same path" {
+  prepare_interrupted
+  replaced_dir_is_refused
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+}
+
+@test "the recovery of a first sync does not empty a replaced container.conf" {
+  prepare
+  interrupt_rsync
+  run gmfn sync_stack_files app
+  stop_interrupting
+  replaced_dir_is_refused
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v1 ]
+}
+
+@test "the recovery refuses a missing stack directory, as with an unmounted disk" {
+  prepare_interrupted
+  mv "$STACK_ROOT/app" "$T/unmounted"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"is missing or not the directory"* ]]
+  [ ! -e "$STACK_ROOT/app" ]
+  [ -s "$STATE_DIR/inflight/app" ]
+  mv "$T/unmounted" "$STACK_ROOT/app"
+  gmfn sync_stack_files app
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
+}
+
+@test "a marker without identity or with another birth time is refused" {
+  prepare_interrupted
+  mapfile -d '' -t fields <"$STATE_DIR/inflight/app"
+  # a reused inode number alone is not enough
+  printf '%s\0' "${fields[@]:0:3}" "${fields[3]%:*}:1" >"$STATE_DIR/inflight/app"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"not the directory of the interrupted sync"* ]]
+  printf '%s\0' "${fields[@]:0:3}" >"$STATE_DIR/inflight/app"
+  run gmfn sync_stack_files app
+  [ "$status" -ne 0 ]
+  [[ $output == *"not the directory of the interrupted sync"* ]]
+  [ -e "$STACK_ROOT/app/container.conf/partial" ]
+  [ -s "$STATE_DIR/inflight/app" ]
 }
