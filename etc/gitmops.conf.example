@@ -23,12 +23,16 @@ HOST_NAME=""
 # --- Deploy ---
 # Stacks deployed first, in this order. Missing ones are skipped.
 STACK_ORDER_FIRST="traefik watchtower"
-# Not implemented yet: WAIT_TIMEOUT, GRACE_SECONDS and BACKUP_KEEP are ignored.
+# Not implemented yet: WAIT_TIMEOUT and GRACE_SECONDS are ignored.
 # Seconds to wait for containers to become healthy (docker compose up --wait-timeout).
 WAIT_TIMEOUT=120
 # Seconds a container without healthcheck must stay running without restarts.
 GRACE_SECONDS=15
-# Number of previous states kept per stack for manual rollback.
+# Number of previous states kept per stack for manual rollback. An integer from
+# 1 to 999999, checked on every command (also "status"). The file sync that
+# makes the backups is not called by "gitmops run" yet. Older backups are only
+# removed after a fully successful sync: while a stack keeps failing, every
+# attempt adds a backup and the count can exceed BACKUP_KEEP (disk space).
 BACKUP_KEEP=3
 
 # --- Notifications (both off by default) ---
