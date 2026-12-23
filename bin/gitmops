@@ -82,6 +82,7 @@ load_config() {
   STACK_ROOT="/srv/docker"
   HOST_NAME=""
   STACK_ORDER_FIRST="traefik watchtower"
+  WAIT_TIMEOUT=120
   BACKUP_KEEP=3
   if [[ -f $CONFIG_FILE ]]; then
     exec 8<"$CONFIG_FILE" || die "cannot open config file: $CONFIG_FILE"
@@ -102,6 +103,12 @@ load_config() {
   : "${REPO_DIR:=$STATE_DIR/repo}"
   # At most 6 digits: a longer number could wrap around in Bash arithmetic.
   [[ $BACKUP_KEEP =~ ^[1-9][0-9]{0,5}$ ]] || die "BACKUP_KEEP must be a positive integer up to 999999"
+  [[ $WAIT_TIMEOUT =~ ^[1-9][0-9]{0,5}$ ]] || die "WAIT_TIMEOUT must be a positive integer up to 999999"
+}
+
+# Where a stack lives on this host. The only place that maps a name to a path.
+stack_dir() {
+  echo "$STACK_ROOT/$1"
 }
 
 # Close the lock descriptor (fd 9) for git, so no git child can outlive a run
@@ -180,6 +187,32 @@ state_set_status() {
   state_commit "$tmp" "$f"
 }
 
+# The deploy attempt failed: stack status [failed_tree]. tree and commit keep the
+# last good deployment. With failed_tree the stack was already being restarted:
+# that tree is not tried again. An older failed_tree stays without it.
+state_set_failure() {
+  local f tmp
+  f=$(state_file "$1")
+  tmp=$(mktemp "$f.XXXXXX")
+  jq --arg s "$2" --arg ft "${3:-}" --arg t "$(now)" '
+    (if .status == $s and $ft == "" then . else .time = $t end)
+    | .status = $s
+    | (if $ft == "" then . else .failed_tree = $ft end)
+    | del(.pending_since, .ack)' "$f" >"$tmp"
+  state_commit "$tmp" "$f"
+}
+
+# The stack is about to be taken down. The field stays until a deployment has
+# succeeded (state_write), whatever happens in between: only then the stack is
+# known to run again. The markers in inflight/ cannot tell, they are about files.
+state_set_restarting() {
+  local f tmp
+  f=$(state_file "$1")
+  tmp=$(mktemp "$f.XXXXXX")
+  jq --arg t "$(now)" '.restarting_since //= $t' "$f" >"$tmp"
+  state_commit "$tmp" "$f"
+}
+
 # Repo-level status (ok, fetch_failed) lives in state/_repo.json.
 repo_status_write() {
   local f tmp head="" last_ok
@@ -202,9 +235,9 @@ repo_status_write() {
   state_commit "$tmp" "$f"
 }
 
-# The run got to its end: only now last_ok moves. A run that aborts after the
-# fetch must look stale to the monitoring. Failed stacks do not count here, they
-# have their own status.
+# The run got to its end and every deployment it tried succeeded: only now last_ok
+# moves. A tree that failed before and is not tried again does not count, its
+# stack has its own status.
 run_completed() {
   local f tmp
   f=$(state_file _repo)
@@ -511,7 +544,8 @@ restore_interrupted_files() {
 # started like that, compose would read a wrong or no .env. If the files cannot
 # be restored it returns 1, the marker stays and the next sync tries again.
 revert_stack_files() {
-  local stack=$1 stack_dir=$STACK_ROOT/$1 mcommit=unknown rc=0
+  local stack=$1 stack_dir mcommit=unknown rc=0
+  stack_dir=$(stack_dir "$stack")
   restore_interrupted_files "$stack" "$stack_dir" "$STATE_DIR/inflight/$stack" || rc=$?
   case $rc in
     0) log "stack=$stack commit=${mcommit:0:7} previous files restored" ;;
@@ -618,7 +652,7 @@ sync_stack_files() {
   [[ $stack =~ $STACK_NAME_RE ]] || die "refusing to sync invalid stack name ${stack@Q}"
   [[ -n $STACK_ROOT && $STACK_ROOT == /* ]] || die "STACK_ROOT must be an absolute path"
   # STACK_ROOT itself may be a symlink (e.g. /srv/docker on another disk), see SECURITY.md.
-  stack_dir=$STACK_ROOT/$stack
+  stack_dir=$(stack_dir "$stack")
   if [[ -L $stack_dir || -L $stack_dir/container.conf ]]; then
     echo "gitmops: $stack_dir or its container.conf is a symlink, refusing to sync" >&2
     return 1
@@ -731,9 +765,139 @@ sync_stack_files() {
   log "stack=$stack files synced commit=${commit:0:7} tree=${tree:0:7}"
 }
 
-# Print "stack<TAB>action": new, changed, unchanged or orphan.
+# ---- docker ----------------------------------------------------------------
+
+# The compose project of a stack: its name without dots, the same as compose makes
+# of the directory name.
+project_name() {
+  echo "${1//./}"
+}
+
+# Print another stack, in the repo or known on this host, with the same project
+# name: app.one and appone. Deploying one would take down the other.
+same_project() {
+  local s f project listing
+  project=$(project_name "$1")
+  listing=$(repo_stacks)
+  for f in "$STATE_DIR"/state/*.json; do
+    s=${f##*/}
+    [[ ! -e $f || $s == _* ]] || listing+=$'\n'${s%.json}
+  done
+  while IFS= read -r s; do
+    if [[ -n $s && $s != "$1" && $(project_name "$s") == "$project" ]]; then
+      echo "$s"
+      return 0
+    fi
+  done <<<"$listing"
+}
+
+# dc STACK ARGS...: docker compose for one stack. The project directory is the
+# stack directory, as if started by hand there. Without it compose would take
+# container.conf, and ./data would point into it. The project name is always the
+# stack's: a "name:" in the files or COMPOSE_PROJECT_NAME could otherwise hit
+# another stack. No child may read our stdin or keep the lock.
+dc() {
+  local stack=$1 dir
+  dir=$(stack_dir "$stack")
+  shift
+  docker compose --project-directory "$dir" -p "$(project_name "$stack")" \
+    -f "$dir/container.conf/docker-compose.yml" -f "$dir/container.conf/production.yml" "$@" </dev/null 9>&-
+}
+
+# Every stack needs a production.yml, so that a lost one is noticed and not
+# deployed without its settings. An empty file is fine for compose.
+PRODUCTION_HINT="container.conf/production.yml is missing in the repo; if there is nothing to override, commit an empty file"
+has_production() {
+  g cat-file -e "HEAD:hosts/$HOST_NAME/$1/container.conf/production.yml" 2>/dev/null
+}
+
+# The end of compose's output as one line. The error comes last, after the progress.
+# Without the warnings: 'The "x" variable is not set' can quote a part of a
+# password with a dollar sign in it.
+last_lines() {
+  one_line "$({ grep -v 'level=warning' || true; } <<<"$1" | tail -n 3)"
+}
+
+# Why "config" failed. Its own message can quote lines of .env or of an env_file
+# such as secrets.env. So ask again without these files, and only pass on what
+# compose says about the structure of the YAML files: with "include" it reads
+# .env even then.
+config_error() {
+  local out
+  if out=$(dc "$1" --env-file /dev/null config -q --no-env-resolution --no-interpolate 2>&1); then
+    echo "docker compose config failed because of a variable, .env or an env_file (details not shown, they may contain secrets)"
+  elif out=$(grep -m 1 '^validating ' <<<"$out"); then
+    one_line "$out"
+  else
+    echo "docker compose config failed (details not shown, they may contain secrets)"
+  fi
+}
+
+# fail_stack STACK STATUS COMMIT REASON [FAILED_TREE]: counts in the caller's
+# "failures" (dynamic scope).
+fail_stack() {
+  state_set_failure "$1" "$2" "${5:-}"
+  log "error: stack=$1 status=$2 commit=${3:0:7}: $4"
+  echo "gitmops: stack $1: $2: $4" >&2
+  failures=$((failures + 1))
+}
+
+# Deploy the repo's version of a stack. Every failure of the stack itself ends in
+# its state and in "failures", not in the exit code. Call it plainly, not from "if"
+# or "||": that would turn errexit off for the state writes. The caller holds the
+# run lock.
+deploy_stack() {
+  local stack=$1 tree commit out other
+  tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
+  commit=$(g rev-parse HEAD)
+  log "stack=$stack deploying commit=${commit:0:7} tree=${tree:0:7}"
+  if ! has_production "$stack"; then
+    fail_stack "$stack" invalid "$commit" "nothing restarted: $PRODUCTION_HINT"
+    return 0
+  fi
+  other=$(same_project "$stack")
+  if [[ -n $other ]]; then
+    fail_stack "$stack" invalid "$commit" "nothing restarted: stack $other has the same compose project name, rename one of them"
+    return 0
+  fi
+  if ! sync_stack_files "$stack"; then
+    fail_stack "$stack" sync_failed "$commit" "files not synced, nothing restarted"
+    return 0
+  fi
+  if ! dc "$stack" config -q >/dev/null 2>&1; then
+    out=$(config_error "$stack")
+    revert_stack_files "$stack" || true
+    fail_stack "$stack" invalid "$commit" "nothing restarted: $out"
+    return 0
+  fi
+  if ! out=$(dc "$stack" pull --quiet 2>&1); then
+    revert_stack_files "$stack" || true
+    fail_stack "$stack" pull_failed "$commit" "nothing restarted: $(last_lines "$out")"
+    return 0
+  fi
+  # From here on the stack is touched. The marker stays after a failure, so the
+  # next sync starts from the last good files.
+  state_set_restarting "$stack"
+  if ! out=$(dc "$stack" down --remove-orphans 2>&1); then
+    fail_stack "$stack" failed "$commit" "docker compose down: $(last_lines "$out")" "$tree"
+    return 0
+  fi
+  if ! out=$(dc "$stack" up -d --wait --wait-timeout "$WAIT_TIMEOUT" 2>&1); then
+    fail_stack "$stack" failed "$commit" "docker compose up: $(last_lines "$out")" "$tree"
+    return 0
+  fi
+  # State first, see confirm_stack_files.
+  state_write "$stack" ok "$tree" "$commit"
+  confirm_stack_files "$stack" || log "warning: stack=$stack deployed, but its files could not be confirmed"
+  log "stack=$stack status=ok commit=${commit:0:7} tree=${tree:0:7}"
+}
+
+# ---- plan ------------------------------------------------------------------
+
+# Print "stack<TAB>action": new, changed, unchanged, failed (this very tree
+# failed before and is not tried again) or orphan.
 plan() {
-  local s tree old f name listing
+  local s tree old failed restarting marker f name listing
   local -a stacks=()
   local -A in_repo=()
   listing=$(repo_stacks)
@@ -744,8 +908,17 @@ plan() {
     in_repo[$s]=1
     tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
     old=$(state_get "$s" tree)
-    if [[ -z $old ]]; then
+    failed=$(state_get "$s" failed_tree)
+    restarting=$(state_get "$s" restarting_since)
+    marker=$STATE_DIR/inflight/$s
+    if [[ $failed == "$tree" ]]; then
+      printf '%s\tfailed\n' "$s"
+    elif [[ -z $old ]]; then
       printf '%s\tnew\n' "$s"
+    elif [[ -n $restarting ]] || { [[ -e $marker ]] && ! marker_confirmed "$s" "$marker"; }; then
+      # Even if the repo is back on the deployed tree: another one failed or was
+      # cut short since, so the stack may be down.
+      printf '%s\tchanged\n' "$s"
     elif [[ $old == "$tree" ]]; then
       printf '%s\tunchanged\n' "$s"
     else
@@ -790,8 +963,19 @@ clean_leftovers() {
   done
 }
 
+# Checked only when something is to be deployed. Without this a missing docker
+# would look like an invalid stack.
+check_deploy_tools() {
+  local t
+  for t in docker rsync; do
+    command -v "$t" >/dev/null 2>&1 || die "missing required tool for deploying: $t"
+  done
+  docker compose version </dev/null >/dev/null 2>&1 9>&- || die "docker compose (v2 plugin) does not work"
+}
+
 cmd_run() {
-  local s act tree pending=0 lines
+  local s act tree st failures=0 lines
+  local -a todo=()
   acquire_lock || exit 0
   clean_leftovers
   sync_repo || exit 1
@@ -802,20 +986,50 @@ cmd_run() {
       new | changed)
         tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
         state_set_pending "$s" "$tree"
-        pending=$((pending + 1))
+        todo+=("$s")
+        ;;
+      failed)
+        state_clear_pending "$s"
+        # It may have been an orphan or invalid in between.
+        st=$(state_get "$s" status)
+        if [[ $st != failed && $st != rolled_back ]]; then
+          state_set_status "$s" failed
+          log "stack=$s status=failed (this tree failed before, not retried)"
+        fi
         ;;
       unchanged)
         state_clear_pending "$s"
-        # A stack that came back unchanged after being orphaned is fine again.
-        if [[ $(state_get "$s" status) == orphan ]]; then
-          state_set_status "$s" ok
-          log "stack=$s status=ok (back in repo, unchanged)"
-        fi
+        # Back on the deployed tree after being orphaned or after an attempt
+        # that restarted nothing: fine again.
+        st=$(state_get "$s" status)
+        case $st in
+          orphan | invalid | pull_failed | sync_failed)
+            # Putting the files back may have left out a link. Then a start by
+            # hand would read the wrong .env: not fine.
+            if [[ $st != orphan ]] && ! { ensure_link "$(stack_dir "$s")" .env &&
+              ensure_link "$(stack_dir "$s")" docker-compose.yml; }; then
+              log "error: stack=$s status=$st kept, a link in the stack directory is wrong"
+              continue
+            fi
+            state_set_status "$s" ok
+            log "stack=$s status=ok (repo is back on the deployed tree)"
+            ;;
+        esac
         ;;
       orphan)
+        # Killed in its first deployment: containers may run, so keep the file.
+        if [[ -z $(state_get "$s" status) && -n $(state_get "$s" restarting_since) ]]; then
+          state_set_status "$s" orphan
+          log "stack=$s status=orphan (not in repo, its first deployment was interrupted)"
+        fi
         state_clear_pending "$s"
-        # Never deployed and gone again: nothing is left on the host.
+        # Never deployed and gone again: nothing runs on the host.
         [[ -f $(state_file "$s") ]] || continue
+        if [[ -z $(state_get "$s" tree) && -z $(state_get "$s" restarting_since) ]]; then
+          rm -f -- "$(state_file "$s")"
+          log "stack=$s left the repo before it was ever deployed"
+          continue
+        fi
         if [[ $(state_get "$s" status) != orphan ]]; then
           state_set_status "$s" orphan
           log "stack=$s status=orphan (not in repo, left untouched)"
@@ -823,10 +1037,13 @@ cmd_run() {
         ;;
     esac
   done <<<"$lines"
-  if ((pending > 0)); then
-    log "error: $pending stack(s) need deploying, deploy is not implemented yet"
-    die "$pending stack(s) need deploying, but deploy is not implemented yet"
+  if ((${#todo[@]} > 0)); then
+    check_deploy_tools
+    for s in "${todo[@]}"; do
+      deploy_stack "$s"
+    done
   fi
+  ((failures == 0)) || die "$failures stack(s) could not be deployed"
   run_completed
 }
 
@@ -837,7 +1054,14 @@ cmd_dry_run() {
   while IFS=$'\t' read -r s act; do
     [[ -n $s ]] || continue
     case $act in
-      new | changed) echo "$s: would deploy ($act)" ;;
+      new | changed)
+        if has_production "$s"; then
+          echo "$s: would deploy ($act)"
+        else
+          echo "$s: would not deploy ($act), $PRODUCTION_HINT"
+        fi
+        ;;
+      failed) echo "$s: failed before, would not retry until it changes in the repo" ;;
       orphan) echo "$s: orphan, would warn only (not stopped, not removed)" ;;
       *) echo "$s: unchanged" ;;
     esac
@@ -880,12 +1104,13 @@ cmd_adopt() {
     if [[ -e $STATE_DIR/inflight/$s || -L $STATE_DIR/inflight/$s ]]; then
       # Its files may be half written: recording them as deployed would hide that.
       log "warning: stack=$s not adopted, its last file sync was not confirmed"
-      echo "gitmops: skipped $s, its last file sync was not confirmed; check $STACK_ROOT/$s/container.conf, then remove $STATE_DIR/inflight/$s and adopt again" >&2
-    elif [[ -d $STACK_ROOT/$s ]]; then
+      echo "gitmops: skipped $s, its last file sync was not confirmed; check $(stack_dir "$s")/container.conf, then remove $STATE_DIR/inflight/$s and adopt again" >&2
+    elif [[ -d $(stack_dir "$s") ]]; then
       tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$s")
       state_write "$s" ok "$tree" "$commit"
       log "stack=$s adopted tree=${tree:0:7} commit=${commit:0:7}"
       echo "adopted $s"
+      has_production "$s" || echo "gitmops: warning: stack $s: $PRODUCTION_HINT" >&2
     else
       echo "skipped $s (not present in $STACK_ROOT)"
     fi

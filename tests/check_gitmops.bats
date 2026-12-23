@@ -69,9 +69,9 @@ stack() {
   [[ $output =~ last_run_age=[0-9]+s\ last_ok_age=[0-9]+s\;\;1800$ ]]
 }
 
-@test "failed, rolled_back, invalid, pull_failed and skipped are CRITICAL" {
+@test "failed, rolled_back, invalid, pull_failed, sync_failed and skipped are CRITICAL" {
   repo ok
-  for st in failed rolled_back invalid pull_failed skipped; do
+  for st in failed rolled_back invalid pull_failed sync_failed skipped; do
     stack app "$st"
     run chk
     [ "$status" -eq 2 ]

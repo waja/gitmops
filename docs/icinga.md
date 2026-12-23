@@ -22,7 +22,7 @@ GITMOPS CRITICAL - CRIT: app=failed | stacks=4 ok=3 warn=0 crit=1 unknown=0 acke
 | --- | --- |
 | `ok` | OK |
 | `failed`, `rolled_back` | CRITICAL, unless acknowledged with `gitmops ack` (then OK) |
-| `invalid`, `pull_failed` | CRITICAL |
+| `invalid`, `pull_failed`, `sync_failed` | CRITICAL |
 | `skipped` (a priority stack failed) | CRITICAL |
 | `held` (after a manual rollback), `orphan` (removed from the repo) | WARNING |
 | repo status `fetch_failed` | WARNING |
@@ -45,15 +45,14 @@ See [state.md](state.md) for the files, the fields and their lifecycle. The
 plugin uses `status`, `failed_tree`, `ack.tree` and `pending_since` per stack
 and `status`, `time` and `last_ok` from `_repo.json`.
 
-The stale-run check uses `last_ok`, the last run that got to its end, and not
-`time`, the last attempt. Repeated failed fetches, or runs that abort after the
-fetch, therefore end in CRITICAL once `last_ok` is older than `--max-age`. A
-failed fetch alone is a WARNING. Failed stacks do not make a run stale, they are
-reported per stack.
+The stale-run check uses `last_ok`, the last successful run, and not `time`, the
+last attempt. Repeated failed fetches, runs that abort after the fetch, or runs
+in which a deployment fails therefore end in CRITICAL once `last_ok` is older
+than `--max-age`. A failed fetch alone is a WARNING. A stack whose failed tree is
+not tried again does not make a run stale, it is reported per stack.
 
-`failed_tree` and `ack` are written by the deploy parts of gitmops (build-order
-step 3), which are not merged yet. Until then the plugin reports `ok`, `orphan`,
-pending stacks and the repo state. A new stack that was never deployed has no
+`rolled_back`, `skipped`, `held` and `ack` belong to parts of gitmops that are not
+implemented yet. The plugin knows them already. A new stack that was never deployed has no
 `status`, only `pending_since`.
 
 Perfdata: `last_run_age` is the age of the last attempt, `last_ok_age` the age

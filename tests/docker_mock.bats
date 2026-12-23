@@ -79,11 +79,11 @@ compose() {
   [ "$(command -v docker)" = "$BATS_TEST_DIRNAME/mocks/docker" ]
 }
 
-@test "an option before the subcommand other than -f fails loudly" {
-  run docker compose -p other up -d
+@test "an unknown option before the subcommand fails loudly" {
+  run docker compose --profile other up -d
   [ "$status" -eq 99 ]
-  [[ $output == *"unsupported option -p"* ]]
-  run docker compose --project-directory /x up -d
+  [[ $output == *"unsupported option --profile"* ]]
+  run docker compose --project-directory
   [ "$status" -eq 99 ]
   run docker compose -f
   [ "$status" -eq 99 ]

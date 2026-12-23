@@ -1,0 +1,536 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# "gitmops run" deploying stacks, with the fake docker.
+
+load test_helper
+
+# calls [STACK]: the compose subcommands so far, "stack:subcommand" in order
+calls() {
+  sed -nE 's/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)? ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
+    { grep "^${1:-.*}:" || true; } | paste -sd' '
+}
+
+field() { jq -r --arg k "$2" '.[$k] // "none"' "$STATE_DIR/state/$1.json"; }
+tree() { git -C "$WORK" rev-parse "HEAD:hosts/host01/$1"; }
+live() { cat "$STACK_ROOT/$1/container.conf/docker-compose.yml"; }
+
+# deployed STACK...: v1 of each stack is deployed, the docker log is empty again
+deployed() {
+  local s
+  for s in "$@"; do add_stack "$s" v1; done
+  commit_push v1
+  gm run
+  : >"$DOCKER_LOG"
+}
+
+# change STACK CONTENT
+change() {
+  add_stack "$1" "$2"
+  commit_push "$1 $2"
+}
+
+@test "a changed stack is deployed, the others are not touched" {
+  deployed app db
+  change app v2
+  run gm run
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(live app)" = v2 ]
+  [ "$(field app status)" = ok ]
+  [ "$(field app tree)" = "$(tree app)" ]
+  [ "$(field app commit)" = "$(git -C "$WORK" rev-parse HEAD)" ]
+  [ "$(field app pending_since)" = none ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  grep -q "stack=app status=ok commit=" "$LOGGER_LOG"
+  : >"$DOCKER_LOG"
+  gm run
+  [ ! -s "$DOCKER_LOG" ]
+}
+
+@test "every compose call names the project directory and both files, down keeps volumes" {
+  d=$STACK_ROOT/app
+  add_stack app
+  echo prod >"$WORK/hosts/host01/app/container.conf/production.yml"
+  commit_push init
+  echo 'WAIT_TIMEOUT=7' >>"$T/gitmops.conf"
+  COMPOSE_PROJECT_NAME=other gm run
+  p="app compose --project-directory $d -p app -f $d/container.conf/docker-compose.yml -f $d/container.conf/production.yml"
+  [ "$(grep -v 'compose version$' "$DOCKER_LOG")" = "$p config -q
+$p pull --quiet
+$p down --remove-orphans
+$p up -d --wait --wait-timeout 7" ]
+}
+
+@test "docker gets neither the lock nor the list of stacks" {
+  add_stack app
+  add_stack db
+  commit_push init
+  cat >"$DOCKER_MOCK_DIR/hook" <<HOOK
+#!/usr/bin/env bash
+echo "x \$([[ -e /proc/self/fd/9 ]] && echo lock) \$(cat)" >>"$T/seen"
+HOOK
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  gm run
+  [ "$(sort -u "$T/seen" | tr -d ' ')" = x ]
+  [ "$(calls db)" = "db:config db:pull db:down db:up" ]
+}
+
+@test "a stack without production.yml is invalid, untouched, and an empty file is suggested" {
+  deployed app
+  git -C "$WORK" rm -q hosts/host01/app/container.conf/production.yml
+  commit_push "lose production.yml"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack app: invalid: nothing restarted: container.conf/production.yml is missing in the repo"*"commit an empty file"* ]]
+  grep -q "stack=app status=invalid .*commit an empty file" "$LOGGER_LOG"
+  [ -z "$(calls)" ]
+  [ -e "$STACK_ROOT/app/container.conf/production.yml" ]
+  run gm dry-run
+  [[ $output == *"app: would not deploy (changed)"*"commit an empty file"* ]]
+  run gm adopt
+  [ "$status" -eq 0 ]
+  [[ $output == *"warning: stack app: "*"commit an empty file"* ]]
+  add_stack app v1
+  commit_push "empty production.yml"
+  gm run
+  [ "$(field app status)" = ok ]
+}
+
+@test "new stacks are created and started, priority stacks first, then A-Z" {
+  for s in zeta alpha watchtower traefik; do add_stack "$s"; done
+  commit_push init
+  gm run
+  [ "$(calls | tr ' ' '\n' | grep :up | paste -sd' ')" = "traefik:up watchtower:up alpha:up zeta:up" ]
+  # one stack is finished before the next begins
+  [[ $(calls) == "traefik:config traefik:pull traefik:down traefik:up watchtower:config "* ]]
+  [ "$(readlink "$STACK_ROOT/alpha/docker-compose.yml")" = container.conf/docker-compose.yml ]
+}
+
+@test "data/ and secrets.env stay untouched" {
+  deployed app
+  mkdir "$STACK_ROOT/app/data"
+  echo d >"$STACK_ROOT/app/data/f"
+  echo s >"$STACK_ROOT/app/secrets.env"
+  before=$(find "$STACK_ROOT/app/data" "$STACK_ROOT/app/secrets.env" -printf '%p %s %m %T@ %C@\n' | sort)
+  change app v2
+  gm run
+  change app v3
+  docker_script app up 1
+  run gm run
+  [ "$(find "$STACK_ROOT/app/data" "$STACK_ROOT/app/secrets.env" -printf '%p %s %m %T@ %C@\n' | sort)" = "$before" ]
+}
+
+@test "an invalid compose file restarts nothing, restores the files and is tried again" {
+  deployed app
+  old=$(tree app)
+  change app broken
+  docker_script app config 1
+  echo "validating app.yml: services.web must be a mapping" >"$DOCKER_MOCK_DIR/app.config.err"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack app: invalid: nothing restarted: validating app.yml: services.web must be a mapping"* ]]
+  # the second config only asks for a reason that is safe to print
+  [ "$(calls)" = "app:config app:config" ]
+  [ "$(live app)" = v1 ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+  [ "$(field app status)" = invalid ]
+  [ "$(field app tree)" = "$old" ]
+  [ "$(field app failed_tree)" = none ]
+  [ "$(field app pending_since)" = none ]
+  t=$(field app time)
+  sleep 1
+  run gm run
+  [ "$(field app time)" = "$t" ]
+  docker_script app config 0
+  gm run
+  [ "$(field app status)" = ok ]
+  [ "$(live app)" = broken ]
+}
+
+@test "a config error never shows what could come from .env or secrets.env" {
+  deployed app
+  change app v2
+  echo 'failed to read .env: line 2: unterminated quoted value "hunter2' >"$DOCKER_MOCK_DIR/app.config.err"
+  # once the second call works without these files, once it fails like the first
+  for second in 0 1; do
+    docker_script app config 1 "$second"
+    run gm run
+    [ "$status" -eq 1 ]
+    [[ $output == *"stack app: invalid: "*"details not shown"* ]]
+    [[ $output != *hunter2* ]]
+  done
+  grep -q -- "--env-file /dev/null config -q --no-env-resolution --no-interpolate" "$DOCKER_LOG"
+  run grep hunter2 "$LOGGER_LOG"
+  [ "$status" -eq 1 ]
+}
+
+@test "warnings of compose are left out of the reason, they can quote a part of a password" {
+  deployed app
+  change app v2
+  docker_script app up 1
+  printf '%s\n' 'time="x" level=warning msg="The \"hunter2\" variable is not set."' "no such image" >"$DOCKER_MOCK_DIR/app.up.err"
+  run gm run
+  [[ $output == *"no such image"* ]]
+  [[ $output != *hunter2* ]]
+}
+
+@test "two stacks with the same compose project name are refused, also if one is unchanged" {
+  deployed app.one db
+  add_stack db v2
+  change appone v1
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack appone: invalid: nothing restarted: stack app.one has the same compose project name"* ]]
+  [ -z "$(calls appone)" ]
+  [ "$(field db status)" = ok ]
+  # an orphan may still run
+  git -C "$WORK" rm -rq hosts/host01/app.one
+  commit_push "remove app.one"
+  run gm run
+  [ "$(field app.one status)" = orphan ]
+  [ -z "$(calls appone)" ]
+}
+
+@test "a failed pull restarts nothing, restores the files and is tried again" {
+  deployed app
+  change app v2
+  docker_script app pull 1 0
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(calls)" = "app:config app:pull" ]
+  [ "$(field app status)" = pull_failed ]
+  [ "$(live app)" = v1 ]
+  gm run
+  [ "$(field app status)" = ok ]
+  [ "$(live app)" = v2 ]
+}
+
+@test "back on the deployed tree after invalid is ok again without a restart" {
+  deployed app
+  change app v2
+  docker_script app config 1
+  run gm run
+  change app v1
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(field app status)" = ok ]
+  [ ! -s "$DOCKER_LOG" ]
+}
+
+@test "a failed up is remembered and not tried again until the tree changes" {
+  deployed app
+  old=$(tree app)
+  change app v2
+  docker_script app up 1 0
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack app: failed: docker compose up: "* ]]
+  [ "$(field app status)" = failed ]
+  [ "$(field app failed_tree)" = "$(tree app)" ]
+  [ "$(field app tree)" = "$old" ]
+  [ "$(field app pending_since)" = none ]
+  : >"$DOCKER_LOG"
+  # not tried again, also when another stack changes
+  change db v1
+  run gm run
+  [ "$status" -eq 0 ]
+  [ -z "$(calls app)" ]
+  [ "$(field app status)" = failed ]
+  run gm dry-run
+  [[ $output == *"app: failed before, would not retry"* ]]
+  change app v3
+  gm run
+  [ "$(calls app)" = "app:config app:pull app:down app:up" ]
+  [ "$(field app status)" = ok ]
+  [ "$(field app failed_tree)" = none ]
+  # the files of the failed attempt never became a backup
+  run grep -rl v2 "$STATE_DIR/backups/app"
+  [ "$status" -eq 1 ]
+}
+
+@test "a failed down does not start the stack" {
+  deployed app
+  change app v2
+  docker_script app down 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(calls)" = "app:config app:pull app:down" ]
+  [ "$(field app status)" = failed ]
+  [ "$(field app failed_tree)" = "$(tree app)" ]
+}
+
+@test "back on the last good tree after a failure is deployed, the stack may be down" {
+  deployed app
+  change app v2
+  docker_script app up 1 0
+  run gm run
+  # an invalid commit in between restarts nothing and must not hide the failure
+  change app v3
+  docker_script app config 1
+  run gm run
+  [ "$(field app status)" = invalid ]
+  docker_script app config 0
+  change app v1
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(field app status)" = ok ]
+  [ "$(live app)" = v1 ]
+}
+
+@test "back on the failed tree after an invalid one is failed again, not deployed" {
+  deployed app
+  change app v2
+  docker_script app up 1
+  run gm run
+  change app v3
+  docker_script app config 1
+  run gm run
+  change app v2
+  : >"$DOCKER_LOG"
+  gm run
+  [ ! -s "$DOCKER_LOG" ]
+  [ "$(field app status)" = failed ]
+}
+
+@test "a new stack that fails is remembered too" {
+  add_stack app
+  commit_push init
+  docker_script app up 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(field app status)" = failed ]
+  [ "$(field app tree)" = none ]
+  : >"$DOCKER_LOG"
+  gm run
+  [ ! -s "$DOCKER_LOG" ]
+}
+
+@test "a new invalid stack that leaves the repo again leaves no state" {
+  add_stack app
+  add_stack bad
+  commit_push init
+  docker_script bad config 1
+  run gm run
+  [ "$(field bad status)" = invalid ]
+  git -C "$WORK" rm -rq hosts/host01/bad
+  commit_push "remove bad"
+  gm run
+  [ ! -e "$STATE_DIR/state/bad.json" ]
+}
+
+@test "a failed sync leads to no docker call for that stack and keeps the deployed tree" {
+  deployed app db
+  old=$(tree app)
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  echo mine >"$STACK_ROOT/app/docker-compose.yml"
+  add_stack db v2
+  change app v2
+  run gm run
+  [ "$status" -eq 1 ]
+  [ -z "$(calls app)" ]
+  [ "$(calls db)" = "db:config db:pull db:down db:up" ]
+  [ "$(field app status)" = sync_failed ]
+  [ "$(field app tree)" = "$old" ]
+  [ "$(field app failed_tree)" = none ]
+  [ "$(live app)" = v1 ]
+  [ "$(cat "$STACK_ROOT/app/docker-compose.yml")" = mine ]
+}
+
+@test "with BACKUP_KEEP=1 the working files survive any number of failures" {
+  echo BACKUP_KEEP=1 >>"$T/gitmops.conf"
+  deployed app
+  for i in 2 3 4; do
+    change app "v$i"
+    docker_script app up 1
+    run gm run
+    [ "$(field app status)" = failed ]
+    [ "$(cat "$STATE_DIR"/backups/app/*/container.conf/docker-compose.yml)" = v1 ]
+  done
+  change app v5
+  docker_script app config 1
+  for i in 1 2 3; do run gm run; done
+  [ "$(live app)" = v1 ]
+}
+
+@test "a run killed between down and up is made up for, also back on the old tree" {
+  deployed app
+  change app v2
+  cat >"$DOCKER_MOCK_DIR/hook" <<'HOOK'
+#!/usr/bin/env bash
+[[ $2 != up ]] || pkill -9 -f "$T/gitmops.conf"
+HOOK
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  run gm run
+  [ -e "$STATE_DIR/inflight/app" ]
+  [ "$(field app status)" = ok ]
+  rm "$DOCKER_MOCK_DIR/hook"
+  change app v1
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(live app)" = v1 ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+}
+
+# killed_between_down_and_up: the next "gm run" dies there
+killed_between_down_and_up() {
+  cat >"$DOCKER_MOCK_DIR/hook" <<'HOOK'
+#!/usr/bin/env bash
+[[ $2 != up ]] || pkill -9 -f "$T/gitmops.conf"
+HOOK
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  run gm run
+  rm "$DOCKER_MOCK_DIR/hook"
+}
+
+@test "a killed deployment is not forgotten when the next attempts fail before down" {
+  deployed app
+  change app v2
+  killed_between_down_and_up
+  change app v1
+  docker_script app config 1 1 0
+  run gm run
+  [ "$(field app status)" = invalid ]
+  docker_script app pull 1 0
+  run gm run
+  [ "$(field app status)" = pull_failed ]
+  [ "$(field app restarting_since)" != none ]
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(field app status)" = ok ]
+  [ "$(field app restarting_since)" = none ]
+}
+
+@test "a stack killed in its first deployment and removed from the repo becomes an orphan" {
+  add_stack app
+  commit_push init
+  killed_between_down_and_up
+  git -C "$WORK" rm -rq hosts/host01/app
+  commit_push "remove app"
+  gm run
+  [ "$(field app status)" = orphan ]
+  gm run
+  [ "$(field app status)" = orphan ]
+}
+
+@test "back on the deployed tree is not ok while a link in the stack directory is wrong" {
+  deployed app
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  echo mine >"$STACK_ROOT/app/docker-compose.yml"
+  change app v2
+  run gm run
+  change app v1
+  run gm run
+  [ "$(field app status)" = sync_failed ]
+  rm "$STACK_ROOT/app/docker-compose.yml"
+  gm run
+  [ "$(field app status)" = ok ]
+  [ -L "$STACK_ROOT/app/docker-compose.yml" ]
+}
+
+@test "one failing stack does not stop the others, but the run is not a successful one" {
+  deployed app db
+  jq '.last_ok = "2026-01-01T00:00:00Z"' "$STATE_DIR/state/_repo.json" >"$T/r.json"
+  mv "$T/r.json" "$STATE_DIR/state/_repo.json"
+  add_stack app v2
+  change db v2
+  docker_script app up 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"1 stack(s) could not be deployed"* ]]
+  [ "$(field db status)" = ok ]
+  [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
+  # the failed tree is not tried again: nothing fails in this run
+  gm run
+  [ "$(field app status)" = failed ]
+  [ "$(field _repo last_ok)" != "2026-01-01T00:00:00Z" ]
+}
+
+@test "the lock is held during every docker call, also with several stacks" {
+  add_stack app
+  add_stack db
+  commit_push init
+  cat >"$DOCKER_MOCK_DIR/hook" <<HOOK
+#!/usr/bin/env bash
+if flock -n "$STATE_DIR/gitmops.lock" true; then echo free; else echo held; fi >>"$T/lock"
+HOOK
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  gm run
+  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 9 held" ]
+  flock -n "$STATE_DIR/gitmops.lock" true
+}
+
+@test "files are not confirmed when the new state cannot be written" {
+  deployed app
+  old=$(tree app)
+  change app v2
+  mkdir "$T/fakebin"
+  cat >"$T/fakebin/jq" <<FAKE
+#!/bin/bash
+# a full disk: writing the state of the finished deployment fails
+if [[ \$1 == -n && \$* == *"--arg status ok --arg tree"* ]]; then exit 5; fi
+exec $(command -v jq) "\$@"
+FAKE
+  chmod +x "$T/fakebin/jq"
+  PATH="$T/fakebin:$PATH" run gm run
+  [ "$status" -ne 0 ]
+  [[ $(calls) == *"app:up" ]]
+  [ -e "$STATE_DIR/inflight/app" ]
+  [ "$(field app tree)" = "$old" ]
+  # the next run deploys it again
+  gm run
+  [ "$(field app tree)" = "$(tree app)" ]
+  [ ! -e "$STATE_DIR/inflight/app" ]
+}
+
+@test "without docker nothing is touched and the run is not a successful one" {
+  deployed app
+  before=$(field _repo last_ok)
+  change app v2
+  docker_script '*' version 1
+  sleep 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"docker compose (v2 plugin) does not work"* ]]
+  [ "$(live app)" = v1 ]
+  [ "$(field app status)" = ok ]
+  [ "$(field app pending_since)" != none ]
+  [ "$(field _repo last_ok)" = "$before" ]
+}
+
+@test "adopt skips a failed stack until its marker is removed" {
+  deployed app
+  change app v2
+  docker_script app up 1
+  run gm run
+  change db v1
+  gm adopt >/dev/null
+  [ "$(field app status)" = failed ]
+  rm "$STATE_DIR/inflight/app"
+  gm adopt >/dev/null
+  [ "$(field app status)" = ok ]
+  [ "$(field app failed_tree)" = none ]
+  : >"$DOCKER_LOG"
+  gm run
+  [ -z "$(calls app)" ]
+}
+
+@test "dry-run never calls docker" {
+  deployed app
+  change app v2
+  git -C "$STATE_DIR/repo" pull -q
+  before=$(snapshot)
+  gm dry-run
+  [ "$(snapshot)" = "$before" ]
+  [ ! -s "$DOCKER_LOG" ]
+}
+
+@test "a bad WAIT_TIMEOUT is refused" {
+  echo 'WAIT_TIMEOUT=2m' >>"$T/gitmops.conf"
+  run gm status
+  [ "$status" -eq 1 ]
+  [[ $output == *"WAIT_TIMEOUT must be a positive integer"* ]]
+}

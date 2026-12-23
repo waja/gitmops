@@ -7,32 +7,45 @@ gitmops is not a Docker orchestrator, not a management platform and not a
 replacement for Portainer or Komodo. It does one thing: keep Docker Compose
 stacks in line with the state defined in Git. A systemd timer runs it on each
 host, it compares the host's directory in a Git repository with what was last
-deployed, and (once implemented) redeploys what changed.
+deployed, and redeploys what changed.
 
 ## Status
 
-Pre-alpha, not usable for deployments yet.
+Pre-alpha, not ready for production.
 
-Works today: `gitmops dry-run`, `status` and `adopt`, and `gitmops run` up to
-the planning step (fast-forward-only fetch, per-stack change detection, orphan
-detection).
+Works today: `gitmops run` (fast-forward-only fetch, then for each changed or new
+stack: sync the files, `config`, `pull`, `down`, `up --wait`), `dry-run`,
+`status` and `adopt`.
 
 Also there: the Icinga plugin `check_gitmops` (see [docs/icinga.md](docs/icinga.md)).
 
-Not implemented yet: deploy, health gate, rollback, hold, mail and Pushover
-notifications. `gitmops run` exits with an error as soon as
-a stack would need deploying, so do not enable the timer yet. See
-`gitmops --help` for the commands.
+Not implemented yet: soak time, rollback, hold, `retry`, `ack`, mail and Pushover
+notifications. A stack that fails to start stays as it is, possibly down, and is
+only tried again when it changes in the repository. So do not enable the timer yet. See `gitmops --help` for the commands.
+
+## Stacks
+
+Each stack is `hosts/<host>/<stack>/container.conf/` in the stacks repository,
+with `docker-compose.yml` and `production.yml`. Both are required. If there is
+nothing to override, commit an empty `production.yml`.
+
+Compose runs with `/srv/docker/<stack>` as the project directory, so relative
+paths such as `./data` start there. The project always gets the name of the stack
+without dots. A `name:` in the Compose files or `COMPOSE_PROJECT_NAME` is ignored,
+and two stacks whose names differ only in dots are refused.
+Everything in `container.conf/` on the host that is not in the repository is
+deleted by a deployment. Keep secrets in `secrets.env` next to it.
 
 ## Requirements
 
 - Developed on Debian 13; needs bash 4.4 or newer.
-- Today: git, jq, flock (util-linux), logger, hostname and stat (coreutils).
-- Planned for deployment: Docker with the Compose v2 plugin, rsync, and curl (for the optional Pushover notifications).
+- git, jq, flock (util-linux), logger, hostname and stat (coreutils).
+- For deployments: Docker with the Compose v2 plugin, and rsync.
+- Planned: curl (for the optional Pushover notifications).
 
 ## Security
 
-gitmops is designed to run as root. Once deployment is implemented, anyone who
+gitmops is designed to run as root. Anyone who
 can modify the branch gitmops follows (directly or through an accepted pull
 request) can effectively execute commands as root on the hosts. See
 [SECURITY.md](SECURITY.md) for the trust model and how to report
