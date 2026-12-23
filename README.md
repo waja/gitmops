@@ -17,8 +17,10 @@ Works today: `gitmops dry-run`, `status` and `adopt`, and `gitmops run` up to
 the planning step (fast-forward-only fetch, per-stack change detection, orphan
 detection).
 
+Also there: the Icinga plugin `check_gitmops` (see [docs/icinga.md](docs/icinga.md)).
+
 Not implemented yet: deploy, health gate, rollback, hold, mail and Pushover
-notifications, the Icinga plugin. `gitmops run` exits with an error as soon as
+notifications. `gitmops run` exits with an error as soon as
 a stack would need deploying, so do not enable the timer yet. See
 `gitmops --help` for the commands.
 

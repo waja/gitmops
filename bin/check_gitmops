@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# check_gitmops - Icinga/Nagios plugin for gitmops. Reads the state files only:
+# no root, no Docker, no Git, never writes anything.
+# Exit codes: 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN. One line of output plus perfdata.
+set -euo pipefail
+shopt -s inherit_errexit
+
+STATE_DIR=/var/lib/gitmops
+MAX_AGE=30      # minutes since the last successful fetch before CRITICAL
+PENDING_WARN=30 # minutes a new commit may wait before WARNING
+
+usage() {
+  cat <<'USAGE'
+Usage: check_gitmops [-d STATE_DIR] [--max-age MINUTES] [--pending-warn MINUTES]
+
+Checks the state files of gitmops (STATE_DIR/state/*.json).
+  -d, --state-dir DIR     state directory (default /var/lib/gitmops)
+  --max-age MINUTES       CRITICAL if the last successful fetch is older
+                          (default 30)
+  --pending-warn MINUTES  WARNING if a new commit is not deployed after this
+                          long (default 30)
+  -h, --help              this text
+USAGE
+}
+
+unknown() {
+  echo "GITMOPS UNKNOWN - $*"
+  exit 3
+}
+
+# Any unexpected failure is UNKNOWN, never a silent exit 1 (which means WARNING).
+trap 'echo "GITMOPS UNKNOWN - internal error in line $LINENO"; exit 3' ERR
+
+positive_int() {
+  [[ $2 =~ ^[1-9][0-9]{0,6}$ ]] || unknown "$1 must be a positive integer, got ${2@Q}"
+}
+
+while (($#)); do
+  case $1 in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -d | --state-dir)
+      (($# >= 2)) || unknown "$1 needs a value"
+      STATE_DIR=$2
+      shift 2
+      ;;
+    --max-age)
+      (($# >= 2)) || unknown "$1 needs a value"
+      positive_int "$1" "$2"
+      MAX_AGE=$2
+      shift 2
+      ;;
+    --pending-warn)
+      (($# >= 2)) || unknown "$1 needs a value"
+      positive_int "$1" "$2"
+      PENDING_WARN=$2
+      shift 2
+      ;;
+    *) unknown "unknown option ${1@Q}, see --help" ;;
+  esac
+done
+
+command -v jq >/dev/null || unknown "jq is not installed"
+
+# A timestamp may be this far ahead of our clock (steps, rounding) before it
+# counts as "in the future".
+SKEW=60
+
+# Seconds since a time in the format gitmops writes (2026-01-31T12:00:00Z),
+# empty if it is not exactly that: date -d would accept "" and "yesterday".
+# Negative if the time is in the future.
+age_of() {
+  local ts now
+  [[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 0
+  ts=$(date -u -d "$1" +%s 2>/dev/null) || return 0
+  now=$(date -u +%s)
+  echo $((now - ts))
+}
+
+dir=$STATE_DIR/state
+[[ -d $dir ]] || unknown "state directory $dir is missing or not accessible (gitmops never ran?)"
+
+total=0 n_ok=0 n_warn=0 n_crit=0 n_unknown=0 acked=0
+crit_items="" warn_items="" unknown_items=""
+add() { # add LEVEL ITEM
+  case $1 in
+    crit) crit_items+="${crit_items:+, }$2" n_crit=$((n_crit + 1)) ;;
+    warn) warn_items+="${warn_items:+, }$2" n_warn=$((n_warn + 1)) ;;
+    unknown) unknown_items+="${unknown_items:+, }$2" n_unknown=$((n_unknown + 1)) ;;
+  esac
+}
+
+# Fields are joined with "|": a non-whitespace separator keeps empty fields.
+# --- repo level (state/_repo.json) ---
+repo=$dir/_repo.json
+run_age=""
+if [[ ! -f $repo ]]; then
+  unknown "$repo is missing or not accessible (no completed run yet?)"
+fi
+repo_fields=$(jq -r '[.status // "", .time // "", .last_ok // ""] | join("|")' "$repo" 2>/dev/null) ||
+  unknown "$repo is not valid JSON"
+IFS='|' read -r repo_status repo_time repo_last_ok <<<"$repo_fields"
+# time is the last attempt, last_ok the last successful fetch. A file from
+# before last_ok existed counts its time as last_ok if the status is ok.
+run_age=$(age_of "$repo_time")
+[[ -n $run_age ]] || unknown "$repo has no valid time"
+if [[ -z $repo_last_ok && $repo_status == ok ]]; then
+  repo_last_ok=$repo_time
+fi
+ok_age=""
+case $repo_status in
+  ok) ;;
+  fetch_failed) add warn "repo=fetch_failed" ;;
+  *) add unknown "repo=${repo_status:-none}" ;;
+esac
+if [[ -z $repo_last_ok ]]; then
+  add unknown "no successful fetch recorded"
+else
+  ok_age=$(age_of "$repo_last_ok")
+  if [[ -z $ok_age ]]; then
+    add unknown "last_ok is not a valid time"
+    ok_age=""
+  elif ((ok_age < -SKEW)); then
+    add unknown "last_ok is in the future"
+    ok_age=""
+  elif ((ok_age > MAX_AGE * 60)); then
+    add crit "last successful fetch $((ok_age / 60)) min ago"
+  fi
+fi
+
+# --- stacks ---
+shopt -s nullglob
+for f in "$dir"/*.json; do
+  name=${f##*/}
+  name=${name%.json}
+  [[ $name == _* ]] && continue
+  total=$((total + 1))
+  fields=$(jq -r '[.status // "", .failed_tree // "", .ack.tree // "", .pending_since // ""] | join("|")' "$f" 2>/dev/null) || {
+    add unknown "$name=unreadable"
+    continue
+  }
+  IFS='|' read -r status failed_tree ack_tree pending_since <<<"$fields"
+  level=ok
+  case $status in
+    ok) ;;
+    failed | rolled_back)
+      # An acknowledgement only counts for the very tree that failed.
+      if [[ -n $failed_tree && $ack_tree == "$failed_tree" ]]; then
+        acked=$((acked + 1))
+      else
+        level=crit
+      fi
+      ;;
+    invalid | pull_failed | skipped) level=crit ;;
+    held | orphan) level=warn ;;
+    *) level=unknown ;;
+  esac
+  if [[ $level == ok && -n $pending_since ]]; then
+    pending_age=$(age_of "$pending_since")
+    if [[ -z $pending_age ]]; then
+      level=unknown
+    elif ((pending_age < -SKEW)); then
+      add unknown "$name=pending_since in the future"
+      continue
+    elif ((pending_age > PENDING_WARN * 60)); then
+      add warn "$name=pending $((pending_age / 60)) min"
+      continue
+    fi
+  fi
+  case $level in
+    ok) n_ok=$((n_ok + 1)) ;;
+    *) add "$level" "$name=${status:-none}" ;;
+  esac
+done
+
+((total > 0)) || unknown "no stack state files in $dir"
+
+# CRITICAL beats UNKNOWN beats WARNING.
+if ((n_crit > 0)); then
+  state=CRITICAL
+  code=2
+elif ((n_unknown > 0)); then
+  state=UNKNOWN
+  code=3
+elif ((n_warn > 0)); then
+  state=WARNING
+  code=1
+else
+  state=OK
+  code=0
+fi
+
+msg=""
+[[ -z $crit_items ]] || msg+="CRIT: $crit_items"
+[[ -z $unknown_items ]] || msg+="${msg:+; }UNKNOWN: $unknown_items"
+[[ -z $warn_items ]] || msg+="${msg:+; }WARN: $warn_items"
+if [[ -z $msg ]]; then
+  msg="$total stack(s) ok"
+  ((acked == 0)) || msg+=" ($acked acknowledged)"
+fi
+perf="stacks=$total ok=$n_ok warn=$n_warn crit=$n_crit unknown=$n_unknown acked=$acked last_run_age=${run_age}s"
+[[ -z $ok_age ]] || perf+=" last_ok_age=${ok_age}s;;$((MAX_AGE * 60))"
+echo "GITMOPS $state - $msg | $perf"
+exit "$code"
