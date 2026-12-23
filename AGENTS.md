@@ -61,7 +61,14 @@ Always write the name as `gitmops` (lowercase, ASCII).
 - Do not commit real hostnames, domains, IP addresses, email addresses,
   credentials, tokens, keys or real stack configuration. Use placeholders such
   as `example.org`, `host01`, `192.0.2.0/24` and `user@example.org`.
-- The reconciler must never touch a stack's `data/` directory or `secrets.env`.
+- The reconciler does not touch a stack's `data/` directory. The only exceptions
+  are the opt-in per-stack copy of `data/` between `down` and `up` (read only)
+  and the manual restore `gitmops rollback <stack> --with-data` (the only write
+  into `data/`). Sync, deploy, automatic rollback, `retry`, `dry-run` and the
+  timer never write to `data/`. The reconciler never touches `secrets.env`.
+- The optional veto hook is a local script. Its path comes only from the local
+  config file, never from the stacks repository, the environment or a stack
+  file, and it must pass the same permission checks as the config file.
 - Never print secrets to the journal, mail or console.
 
 ## Language and tone
