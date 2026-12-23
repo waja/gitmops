@@ -232,9 +232,11 @@ repo_stacks() {
 
 # ---- stack files -----------------------------------------------------------
 
-# Keep the newest BACKUP_KEEP backups of a stack, delete the rest.
+# Keep the newest BACKUP_KEEP backups of a stack, delete the rest. The optional
+# second argument is the backup just made: it always stays and counts as one,
+# even if a clock set back makes its name sort before older ones.
 prune_backups() {
-  local dir=$1 b
+  local dir=$1 keep_this=${2:-} b has=0
   local -a all=()
   # A glob, not a listing split at newlines: a path with a newline in it stays
   # one path. Only the timestamp-named directories we create are candidates;
@@ -242,9 +244,13 @@ prune_backups() {
   local LC_COLLATE=C
   for b in "$dir"/*; do
     [[ -d $b && ! -L $b && ${b##*/} =~ ^[0-9T.]+$ ]] || continue
+    if [[ $b == "$keep_this" ]]; then
+      has=1
+      continue
+    fi
     all+=("$b")
   done
-  while ((${#all[@]} > BACKUP_KEEP)); do
+  while ((${#all[@]} > 0 && ${#all[@]} + has > BACKUP_KEEP)); do
     b=${all[0]}
     if ! rm -rf -- "$b"; then
       echo "gitmops: cannot remove old backup $b" >&2
@@ -545,7 +551,7 @@ sync_stack_files() {
   ensure_link "$stack_dir" docker-compose.yml || return 1
   # Last step: only a fully successful sync may delete older backups.
   if [[ -n $backup ]]; then
-    prune_backups "$backup_root" || return 1
+    prune_backups "$backup_root" "$backup" || return 1
   fi
   log "stack=$stack files synced commit=${commit:0:7} tree=${tree:0:7}"
 }

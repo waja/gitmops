@@ -1061,3 +1061,20 @@ FAKE
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = v2 ]
   [ ! -e "$STATE_DIR/inflight/app" ]
 }
+
+@test "pruning never removes the backup just made, even if its name sorts first" {
+  echo 'BACKUP_KEEP=1' >>"$T/gitmops.conf"
+  d="$T/bk"
+  mkdir -p "$d/20240101T000000.1" "$d/20990101T000000.1" "$d/20990101T000000.2"
+  gmfn prune_backups "$d" "$d/20240101T000000.1"
+  [ -d "$d/20240101T000000.1" ]
+  [ ! -e "$d/20990101T000000.1" ]
+  [ ! -e "$d/20990101T000000.2" ]
+  # with room for two, the newest other one stays beside it
+  echo 'BACKUP_KEEP=2' >>"$T/gitmops.conf"
+  mkdir -p "$d/20990101T000000.1" "$d/20990101T000000.2"
+  gmfn prune_backups "$d" "$d/20240101T000000.1"
+  [ -d "$d/20240101T000000.1" ]
+  [ ! -e "$d/20990101T000000.1" ]
+  [ -d "$d/20990101T000000.2" ]
+}
