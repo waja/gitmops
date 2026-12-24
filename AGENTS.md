@@ -65,7 +65,8 @@ Always write the name as `gitmops` (lowercase, ASCII).
   are the opt-in per-stack copy of `data/` between `down` and `up` (read only)
   and the manual restore `gitmops rollback <stack> --with-data` (the only write
   into `data/`). Sync, deploy, automatic rollback, `retry`, `dry-run` and the
-  timer never write to `data/`. The reconciler never touches `secrets.env`.
+  timer never write to `data/`. The reconciler never writes
+  `secrets.env`; it only passes the path to Compose.
 - The optional veto hook is a local script. Its path comes only from the local
   config file, never from the stacks repository, the environment or a stack
   file, and it must pass the same permission checks as the config file.

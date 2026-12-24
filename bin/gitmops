@@ -802,7 +802,8 @@ same_project() {
 }
 
 # compose ARGS...: docker compose with a clean environment. A variable of the caller
-# would win over .env, even an empty one, and hide that a stack does not set it. Only pass on what docker itself needs to find its plugins and daemon.
+# would win over .env and secrets.env, even an empty one, and hide that a stack does
+# not set it. Only pass on what docker itself needs to find its plugins and daemon.
 # No child may keep the lock.
 compose() {
   local v
@@ -813,17 +814,35 @@ compose() {
   env -i "${vars[@]}" docker compose "$@" 9>&-
 }
 
-# dc STACK ARGS...: docker compose for one stack. The project directory is the
-# stack directory, as if started by hand there. Without it compose would take
+# compose_stack STACK ARGS...: docker compose for one stack. The project directory
+# is the stack directory, as if started by hand there. Without it compose would take
 # container.conf, and ./data would point into it. The project name is always the
 # stack's: a "name:" in the files or COMPOSE_PROJECT_NAME could otherwise hit
 # another stack. No child may read our stdin.
-dc() {
+# Does not pass secrets.env: everything but config_error must use dc.
+compose_stack() {
   local stack=$1 dir
   dir=$(stack_dir "$stack")
   shift
   compose --project-directory "$dir" -p "$(project_name "$stack")" \
     -f "$dir/container.conf/docker-compose.yml" -f "$dir/container.conf/production.yml" "$@" </dev/null
+}
+
+# dc STACK ARGS...: compose_stack with the env files of the stack. secrets.env also
+# fills ${VAR} in the compose files. With --env-file compose no longer reads .env by
+# itself, so name both; the later file wins. "secrets" is the caller's (dynamic
+# scope): if the file goes away during a deployment, compose must fail and not
+# start the stack with empty values.
+dc() {
+  local stack=$1 dir
+  local -a env_files=()
+  dir=$(stack_dir "$stack")
+  shift
+  if [[ -n $secrets ]]; then
+    [[ ! -e $dir/.env ]] || env_files+=(--env-file "$dir/.env")
+    env_files+=(--env-file "$dir/secrets.env")
+  fi
+  compose_stack "$stack" "${env_files[@]}" "$@"
 }
 
 # Print why the containers on this host rule out a deployment, nothing if they do
@@ -872,13 +891,28 @@ last_lines() {
   one_line "$({ grep -v 'level=warning' || true; } <<<"$1" | tail -n 3)"
 }
 
+# failure_reason STACK OUTPUT: why "pull", "down" or "up" failed. Compose and the
+# daemon quote values from the compose files, such as an image, a device path or a
+# container_name. With a secrets.env these can be secrets, in any spelling, so then
+# only pass on that a container is unhealthy or has exited, without its name.
+# "secrets" is the caller's, as for dc.
+failure_reason() {
+  local out
+  if [[ -z $secrets && ! -e $(stack_dir "$1")/secrets.env ]]; then
+    last_lines "$2"
+    return 0
+  fi
+  out=$(grep -m 1 -oE ' (is unhealthy|exited \([0-9]+\))$' <<<"$2" || true)
+  echo "${out:+a container$out }(details not shown, they may contain secrets; run it by hand to see them)"
+}
+
 # Why "config" failed. Its own message can quote lines of .env or of an env_file
 # such as secrets.env. So ask again without these files, and only pass on what
 # compose says about the structure of the YAML files: with "include" it reads
 # .env even then.
 config_error() {
   local out
-  if out=$(dc "$1" --env-file /dev/null config -q --no-env-resolution --no-interpolate 2>&1); then
+  if out=$(compose_stack "$1" --env-file /dev/null config -q --no-env-resolution --no-interpolate 2>&1); then
     echo "docker compose config failed because of a variable, .env or an env_file (details not shown, they may contain secrets)"
   elif out=$(grep -m 1 '^validating ' <<<"$out"); then
     one_line "$out"
@@ -902,7 +936,7 @@ fail_stack() {
 # run lock. A failure is recorded before the files are put back: that removes the
 # marker, and a kill in between would leave no trace of the attempt.
 deploy_stack() {
-  local stack=$1 tree commit out other
+  local stack=$1 tree commit out other secrets=""
   tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
   commit=$(g rev-parse HEAD)
   log "stack=$stack deploying commit=${commit:0:7} tree=${tree:0:7}"
@@ -919,6 +953,8 @@ deploy_stack() {
     fail_stack "$stack" sync_failed "$commit" "files not synced, nothing restarted"
     return 0
   fi
+  # Decided once, see dc.
+  [[ ! -e $(stack_dir "$stack")/secrets.env ]] || secrets=1
   if ! dc "$stack" config -q >/dev/null 2>&1; then
     out=$(config_error "$stack")
     fail_stack "$stack" invalid "$commit" "nothing restarted: $out"
@@ -926,7 +962,7 @@ deploy_stack() {
     return 0
   fi
   if ! out=$(dc "$stack" pull --quiet 2>&1); then
-    fail_stack "$stack" pull_failed "$commit" "nothing restarted: $(last_lines "$out")"
+    fail_stack "$stack" pull_failed "$commit" "nothing restarted: docker compose pull: $(failure_reason "$stack" "$out")"
     revert_stack_files "$stack" || true
     return 0
   fi
@@ -943,11 +979,11 @@ deploy_stack() {
   # next sync starts from the last good files.
   state_set_restarting "$stack"
   if ! out=$(dc "$stack" down --remove-orphans 2>&1); then
-    fail_stack "$stack" failed "$commit" "docker compose down: $(last_lines "$out")" "$tree"
+    fail_stack "$stack" failed "$commit" "docker compose down: $(failure_reason "$stack" "$out")" "$tree"
     return 0
   fi
   if ! out=$(dc "$stack" up -d --wait --wait-timeout "$WAIT_TIMEOUT" 2>&1); then
-    fail_stack "$stack" failed "$commit" "docker compose up: $(last_lines "$out")" "$tree"
+    fail_stack "$stack" failed "$commit" "docker compose up: $(failure_reason "$stack" "$out")" "$tree"
     return 0
   fi
   # State first, see confirm_stack_files.

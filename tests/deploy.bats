@@ -6,7 +6,7 @@ load test_helper
 
 # calls [STACK]: the compose subcommands so far, "stack:subcommand" in order
 calls() {
-  sed -nE 's/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)? ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
+  sed -nE 's/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)* ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
     { grep "^${1:-.*}:" || true; } | paste -sd' '
 }
 
@@ -170,6 +170,24 @@ HOOK
   [ "$status" -eq 1 ]
 }
 
+@test "secrets.env is passed to every compose call, after .env" {
+  d=$STACK_ROOT/app
+  mkdir -p "$d"
+  echo PW=hunter2 >"$d/secrets.env"
+  add_stack app
+  echo TAG=1 >"$WORK/hosts/host01/app/container.conf/.env"
+  commit_push init
+  COMPOSE_ENV_FILES=other.env gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(grep -c -- "production.yml --env-file $d/.env --env-file $d/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 4 ]
+  # without .env in the repo only secrets.env is left
+  git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
+  commit_push "drop .env"
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(grep -c -- "production.yml --env-file $d/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 4 ]
+}
+
 @test "of the caller's variables only those for docker itself reach compose" {
   add_stack app
   commit_push init
@@ -180,6 +198,35 @@ HOOK
   [ "$(sort -u "$T/seen")" = "unset unset unix:///x.sock 1 /home/x" ]
 }
 
+@test "secrets.env that goes away during a deployment: still passed on, and errors stay hidden" {
+  deployed app
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  change app v2
+  docker_script app up 1
+  echo 'no such file: "/dev/hunter2"' >"$DOCKER_MOCK_DIR/app.up.err"
+  # shellcheck disable=SC2016 # for the hook
+  printf '#!/usr/bin/env bash\n[[ $2 != pull ]] || rm "%s"\n' "$STACK_ROOT/app/secrets.env" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  run gm run
+  [ "$status" -eq 1 ]
+  [ ! -e "$STACK_ROOT/app/secrets.env" ]
+  [ "$(grep -c -- "--env-file $STACK_ROOT/app/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 4 ]
+  [[ $output == *"docker compose up: (details not shown"* ]]
+  run grep -r hunter2 "$LOGGER_LOG" "$STATE_DIR/state"
+  [ "$status" -eq 1 ]
+}
+
+@test "the call for a safe config error does not get secrets.env" {
+  deployed app
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  change app v2
+  docker_script app config 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(grep -c secrets.env "$DOCKER_LOG")" -eq 1 ]
+  [[ $(tail -n 1 "$DOCKER_LOG") == *"--env-file /dev/null config"* ]]
+}
+
 @test "warnings of compose are left out of the reason, they can quote a part of a password" {
   deployed app
   change app v2
@@ -188,6 +235,25 @@ HOOK
   run gm run
   [[ $output == *"no such image"* ]]
   [[ $output != *hunter2* ]]
+}
+
+@test "with secrets.env, errors of pull, down and up are not shown" {
+  deployed app
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  n=2
+  for sub in pull down up; do
+    change app "v$n"
+    n=$((n + 1))
+    docker_script app "$sub" 1
+    printf '%s\n' 'no such file: "/dev/hunter2"' "container app-hunter2-1 is unhealthy" >"$DOCKER_MOCK_DIR/app.$sub.err"
+    run gm run
+    [ "$status" -eq 1 ]
+    [[ $output == *"docker compose $sub: a container is unhealthy (details not shown"* ]]
+    [[ $output != *hunter2* ]]
+    docker_script app "$sub" 0
+  done
+  run grep -r hunter2 "$LOGGER_LOG" "$STATE_DIR/state"
+  [ "$status" -eq 1 ]
 }
 
 @test "two stacks with the same compose project name are refused, also if one is unchanged" {

@@ -41,7 +41,43 @@ same name and directory but other Compose files, containers without a project
 label, or containers of the stack started with another `--project-directory` and
 project name.
 Everything in `container.conf/` on the host that is not in the repository is
-deleted by a deployment. Keep secrets in `secrets.env` next to it.
+deleted by a deployment, and `.env` is replaced by the one from the repository.
+
+### Secrets
+
+Keep secrets out of the repository, in `/srv/docker/<stack>/secrets.env` on the
+host (`root:root`, mode `0600`). gitmops never writes this file. If it exists,
+gitmops passes it to Compose together with `.env`, so placeholders such as
+`${MYSQL_PASSWORD}` in the Compose files keep working. A value in `secrets.env`
+wins over the same one in `.env`. Variables from the environment of gitmops do not
+reach Compose, except `PATH`, `HOME` and what Docker needs to find its daemon, such
+as `DOCKER_HOST`.
+
+To move a stack, move the lines with secrets from `container.conf/.env` to
+`secrets.env` unchanged, before you commit the rest of `.env`:
+
+- Also move lines that use a secret, such as `DB_URL=mysql://app:${DB_PASSWORD}@db/app`.
+  `.env` is read first and does not know the values of `secrets.env`.
+- A service with `env_file: .env` no longer gets the secrets that way. Add
+  `secrets.env` to its `env_file` list.
+- Put values with a dollar sign in single quotes, as in `.env`.
+
+With a `secrets.env`, gitmops leaves the details out when `pull`, `down` or `up`
+fails, because they can quote values from the Compose files. Run the command by
+hand to see them.
+
+A changed `secrets.env` does not trigger a deployment, because nothing changes in
+Git. Restart the stack yourself then. By hand, Compose reads only `.env`, so name
+both files, in the stack directory. `-p` takes the stack name without dots:
+
+```sh
+export COMPOSE_ENV_FILES=.env,secrets.env
+docker compose -p <stack> -f docker-compose.yml -f container.conf/production.yml up -d
+```
+
+Compose stops if one of the files does not exist: name only those that the stack has,
+and do not set this for all stacks. Use a fresh shell, because a variable that is
+exported there wins over both files.
 
 ## Requirements
 
