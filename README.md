@@ -45,8 +45,9 @@ deleted by a deployment, and `.env` is replaced by the one from the repository.
 
 ### Secrets
 
-Keep secrets out of the repository, in `/srv/docker/<stack>/secrets.env` on the
-host (`root:root`, mode `0600`). gitmops never writes this file. If it exists,
+Keep secrets out of the repository, in `$STACK_ROOT/<stack>/secrets.env` on the
+host (`STACK_ROOT` is `/srv/docker` by default; `root:root`, mode `0600`).
+gitmops never writes this file. If it exists,
 gitmops passes it to Compose together with `.env`, so placeholders such as
 `${MYSQL_PASSWORD}` in the Compose files keep working. A value in `secrets.env`
 wins over the same one in `.env`. Variables from the environment of gitmops do not
