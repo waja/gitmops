@@ -1,0 +1,8 @@
+{{- range . }}
+{{ .File }}:{{ .StartLine }}: {{ .Description }}
+  Rule: {{ .RuleID }}
+  {{- if .Commit }}
+  Commit: {{ .Commit }}
+  {{- end }}
+  Fingerprint: {{ .Fingerprint }}
+{{ end -}}

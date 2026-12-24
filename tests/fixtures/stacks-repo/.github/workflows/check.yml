@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The same check as the pre-commit hook, for commits made without it.
+name: Check
+
+on: push
+
+permissions: {}
+
+jobs:
+  secrets:
+    name: secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A secret that was removed again is still in the history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          cd "$RUNNER_TEMP"
+          tgz="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${tgz}"
+          echo "${GITLEAKS_SHA256}  ${tgz}" | sha256sum -c -
+          tar -xzf "$tgz" gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+
+      # --remerge-diff: plain git log shows nothing for a merge commit, so a
+      # password added while resolving a conflict would be missed.
+      - name: Look for passwords and keys
+        run: gitleaks git --log-opts="--remerge-diff HEAD" --redact --no-banner --report-format template --report-template .githooks/report.tmpl --report-path - .

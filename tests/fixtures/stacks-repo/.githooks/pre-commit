@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Refuses commits that contain passwords or keys, see "Secret check" in README.md.
+if ! command -v gitleaks >/dev/null; then
+  echo "pre-commit: gitleaks is not installed, commit refused" >&2
+  exit 1
+fi
+# Not --verbose: it prints the whole line, and --redact hides only one value in it.
+exec gitleaks git --staged --redact --no-banner \
+  --report-format template --report-template .githooks/report.tmpl --report-path - .

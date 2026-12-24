@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The default rules find keys and tokens but few simple passwords. The rules
+# below go by the name of a variable instead, whatever its value looks like.
+# False alarm? Append "# gitleaks:allow" to the line.
+title = "stacks repository"
+
+[extend]
+useDefault = true
+
+# In these rules the "secret" starts at the separator, "=" or ":". Otherwise the exceptions of the default
+# rules apply, which let through values such as "truelove1", "aaaa" or "$ecret".
+[[rules]]
+id = "secret-variable"
+description = "Value for a variable that is named like a secret, move it to secrets.env"
+regex = '''(?im)^[ \t]*(?:#[# \t]*)?(?:-[ \t]*)?(?:export[ \t]+)?["']?[a-z0-9_.-]*(?:pass|pwd|_pw|pw\b|secret|token|key|cred|salt)[a-z0-9_.-]*["']?[ \t]*([=:][ \t]*(?:"[^"\r\n]|'[^'\r\n]|[^\s"'#])[^\r\n]*|=#[^\r\n]+)'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value, switches, dots as a placeholder"
+regexes = [
+  '''^[=:]\s*["']?\$\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}["']?(?:\s+#.*)?\s*$''',
+  '''^[=:]\s*"?\$[A-Z_][A-Z0-9_]*"?(?:\s+#.*)?\s*$''',
+  '''(?i)^[=:]\s*["']?(?:true|false)["']?(?:\s+#.*)?\s*$''',
+  '''^[=:]\s*\.{3}\s*$''',
+]
+
+[[rules.allowlists]]
+description = "Path of a secret file, not the secret, and volumes such as keys:/keys"
+regexTarget = "match"
+regexes = [
+  '''(?i)^[^=:]*_FILE["']?[ \t]*[=:][ \t]*["']?(?:\.{0,2}/|\$\{)''',
+  '''^\s*(?:#[# \t]*)?-[ \t]*["']?[A-Za-z0-9_.-]+:/''',
+]
+
+# The rule above needs the name at the start of a line. This one is for lists and
+# maps on one line, such as ["PORT=80", "DB_PASSWORD=x"] and {DB_PASSWORD: x}.
+[[rules]]
+id = "secret-in-list"
+description = "Value for a variable that is named like a secret, move it to secrets.env"
+regex = '''(?i)(?:[\[,]|(?:^|[^$])\{)[ \t]*["']?[a-z0-9_][a-z0-9_.-]*(?:pass|pwd|_pw|pw\b|secret|token|key|cred|salt)[a-z0-9_.-]*["']?[ \t]*([=:][ \t]*(?:"[^"\r\n]+|'[^'\r\n]+|(?:\$\{[^}\r\n]*\}|[^\s"',\]}])+))'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value, switches, volumes such as keys:/keys"
+regexes = [
+  '''^[=:][ \t]*["']?(?:\$\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\$[A-Z_][A-Z0-9_]*)$''',
+  '''(?i)^[=:][ \t]*["']?(?:true|false)$''',
+  '''^:/''',
+]
+
+[[rules.allowlists]]
+description = "Path of a secret file, not the secret"
+regexTarget = "match"
+regexes = ['''(?i)_FILE["']?[ \t]*[=:][ \t]*["']?(?:\.{0,2}/|\$\{)''']
+
+[[rules]]
+id = "password-in-command"
+description = "Password as a command line option, use a variable from secrets.env"
+regex = '''(?i)--[a-z0-9-]*(?:pass|pwd|secret|token)[a-z0-9-]*((?:=|["']?(?:,[ \t]*|[ \t]+))(?:"[^"\r\n]+|'[^'\r\n]+|(?:\$\{[^}\r\n]*\}|[^\s"'])(?:\$\{[^}\r\n]*\}|[^\s"',\]])*))'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value, and options without a value"
+regexes = [
+  '''^(?:=|["']?(?:,[ \t]*|[ \t]+))["']?(?:\${1,2}\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\${1,2}[A-Z_][A-Z0-9_]*)$''',
+  '''^["']?(?:,[ \t]*|[ \t]+)["']?-''',
+]
+
+[[rules.allowlists]]
+description = "Path of a secret file, not the secret"
+regexTarget = "match"
+regexes = ['''(?i)^--[a-z0-9-]*-file\b''']
+
+[[rules]]
+id = "password-in-url"
+description = "Password in a URL, move it to secrets.env"
+regex = '''(?i)[a-z][a-z0-9+.-]*://[^\s:/@]*(:(?:\$\{[^}\r\n]*\}|[^\s@/])+)@'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value"
+regexes = ['''^:(?:\$\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\$[A-Z_][A-Z0-9_]*)$''']
+
+[[rules]]
+id = "password-hash"
+description = "Password hash, for example from htpasswd"
+regex = '''\$(?:apr1|2[aby]|5|6)\$[^\s"']{8,}'''
+
+[[rules]]
+id = "secrets-env"
+description = "secrets.env stays on the host"
+path = '''(^|/)secrets\.env[^/]*$'''

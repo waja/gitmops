@@ -31,23 +31,30 @@ jobs:
       - name: Install bats
         run: sudo apt-get update && sudo apt-get install -y bats rsync
 
-      - name: Install shfmt and actionlint
+      - name: Install shfmt, actionlint and gitleaks
         env:
           SHFMT_VERSION: v3.15.0
           SHFMT_SHA256: f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41
           ACTIONLINT_VERSION: 1.7.12
           ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
         run: |
           cd "$RUNNER_TEMP"
           shfmt_bin="shfmt_${SHFMT_VERSION}_linux_amd64"
           actionlint_tgz="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          gitleaks_tgz="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl -fsSLO "https://github.com/mvdan/sh/releases/download/${SHFMT_VERSION}/${shfmt_bin}"
           curl -fsSLO "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${actionlint_tgz}"
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${gitleaks_tgz}"
           echo "${SHFMT_SHA256}  ${shfmt_bin}" | sha256sum -c -
           echo "${ACTIONLINT_SHA256}  ${actionlint_tgz}" | sha256sum -c -
+          echo "${GITLEAKS_SHA256}  ${gitleaks_tgz}" | sha256sum -c -
           sudo install -m 0755 "$shfmt_bin" /usr/local/bin/shfmt
           tar -xzf "$actionlint_tgz" actionlint
           sudo install -m 0755 actionlint /usr/local/bin/actionlint
+          tar -xzf "$gitleaks_tgz" gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
 
       # In the home directory it wins over the version that comes with the runner.
       - name: Install docker compose
@@ -77,4 +84,4 @@ jobs:
         run: shfmt -d .
 
       - name: actionlint
-        run: actionlint
+        run: actionlint .github/workflows/*.yml tests/fixtures/stacks-repo/.github/workflows/*.yml
