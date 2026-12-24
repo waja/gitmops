@@ -145,7 +145,10 @@ one after the other. `run` exits with 1 if a deployment failed.
 - **Traefik:** a change to the Traefik stack takes it down for a moment, and with it
   the access to everything behind it.
 - **Removed stacks:** a stack that leaves the repository keeps running and is
-  reported as `orphan`. Stopping it and cleaning up is up to you.
+  reported as `orphan`. Stopping it and cleaning up is up to you. Once it is down,
+  also delete `/var/lib/gitmops/state/<stack>.json` (below `STATE_DIR`). Otherwise it
+  stays an `orphan`, and if the same version returns to the repository, gitmops takes
+  it for deployed and does not start it.
 - **Monitoring:** `check_gitmops` reports failed stacks and missing runs, see
   [docs/icinga.md](docs/icinga.md).
 
