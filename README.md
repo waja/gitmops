@@ -17,11 +17,137 @@ Works today: `gitmops run` (fast-forward-only fetch, then for each changed or ne
 stack: sync the files, `config`, `pull`, `down`, `up --wait`), `dry-run`,
 `status` and `adopt`.
 
-Also there: the Icinga plugin `check_gitmops` (see [docs/icinga.md](docs/icinga.md)).
+Also there: the Icinga plugin `check_gitmops`.
 
 Not implemented yet: soak time, rollback, hold, `retry`, `ack`, mail and Pushover
 notifications. A stack that fails to start stays as it is, possibly down, and is
-only tried again when it changes in the repository. So do not enable the timer yet. See `gitmops --help` for the commands.
+only tried again when it changes in the repository. So leave `gitmops.timer`
+disabled until the automatic rollback is there.
+
+## Requirements
+
+- Developed on Debian 13; needs bash 4.4 or newer.
+- git, jq, flock (util-linux), logger, hostname and stat (coreutils).
+- For deployments: Docker with the Compose v2 plugin (2.24 or newer for the
+  `env_file` syntax in the example), and rsync.
+- Planned: curl (for the optional Pushover notifications).
+
+## Installation
+
+```
+git clone https://github.com/waja/gitmops.git
+cd gitmops
+sudo ./install.sh
+```
+
+This copies the commands to `/usr/local/bin`, the systemd units to
+`/etc/systemd/system` and the examples to `/etc/gitmops`. It enables and starts
+nothing. To update, pull and run it again; your `gitmops.conf` stays as it is.
+
+Then create the configuration:
+
+```
+sudo install -m 0600 /etc/gitmops/gitmops.conf.example /etc/gitmops/gitmops.conf
+sudoedit /etc/gitmops/gitmops.conf
+```
+
+root needs read access to the stacks repository and has to know the host key of the
+Git server. With SSH and a deploy key, for `REPO_URL="git@example.org:infra/stacks.git"`
+in `gitmops.conf`:
+
+1. Create a key without a passphrase on the host and tell SSH to use it:
+
+   ```
+   sudo install -d -m 0700 /root/.ssh
+   sudo ssh-keygen -t ed25519 -N "" -f /root/.ssh/gitmops
+   sudo tee -a /root/.ssh/config >/dev/null <<'EOF'
+   Host example.org
+     IdentityFile /root/.ssh/gitmops
+     IdentitiesOnly yes
+   EOF
+   ```
+
+2. Add the output of `sudo cat /root/.ssh/gitmops.pub` to the stacks repository as a
+   deploy key, read-only. Use a separate key for every host.
+3. Test the access as root:
+
+   ```
+   sudo git ls-remote git@example.org:infra/stacks.git main
+   ```
+
+   The first connection shows the fingerprint of the server. Compare it with the one
+   your Git provider publishes before you answer `yes`; this writes it to
+   `/root/.ssh/known_hosts`. If a commit hash and `refs/heads/main` are printed,
+   gitmops can fetch too. Continue with [First run](#first-run).
+
+## Configuration
+
+`/etc/gitmops/gitmops.conf` is sourced by bash. gitmops refuses it unless it belongs
+to root and only the owner can write it. These are the settings to look at first:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `REPO_URL` | none | the stacks repository |
+| `BRANCH` | `main` | the branch to follow |
+| `HOST_NAME` | `hostname -s` | which `hosts/<host>/` belongs to this host |
+| `STACK_ROOT` | `/srv/docker` | where the stacks live |
+| `STACK_ORDER_FIRST` | `traefik watchtower` | deployed first, in this order; the rest follows A-Z |
+| `WAIT_TIMEOUT` | `120` | seconds a stack gets to start and become healthy |
+
+[etc/gitmops.conf.example](etc/gitmops.conf.example) has all of them and says which
+ones have no effect yet.
+
+## Usage
+
+| Command | What it does |
+| --- | --- |
+| `gitmops run` | fetch the repository, deploy changed and new stacks |
+| `gitmops dry-run` | show what `run` would do with the last fetched state, change nothing |
+| `gitmops status` | show the state of every stack |
+| `gitmops adopt` | fetch, then record stacks that exist on the host as deployed, restart nothing |
+
+### First run
+
+1. For stacks that already run on the host, make sure that `container.conf/` is the
+   same there and in the repository, and that the containers were started with these
+   files. `adopt` checks neither, and it fetches the repository first: do not merge
+   anything in between.
+
+   Also check the relative bind mounts, `./data` and all others: gitmops resolves them
+   from `$STACK_ROOT/<stack>/`, so their data has to be in the intended place below that
+   directory. `adopt` does not check this. `docker inspect <container>` shows under
+   `Mounts` which directories are in use. If a stack was started in `container.conf/`,
+   `./data` is `container.conf/data`, and a deployment would delete it. Take such a
+   stack down, move the data of every relative bind mount and check that it is complete.
+   Only then start the stack again, with the command from [Secrets](#secrets), and
+   adopt it.
+2. `sudo gitmops adopt` takes them over without a restart. It prints `adopted <stack>`
+   for each of them, and `skipped <stack>` for those that are not on the host yet. It
+   only looks for the directory `$STACK_ROOT/<stack>`, so do not create one for a new
+   stack before this step: it would count as deployed and never be started. If a stack
+   that does not run left its directory behind, move that directory out of `STACK_ROOT`
+   before this step. Otherwise `adopt` wrongly records the stack as deployed.
+3. `sudo gitmops dry-run` shows what is left to deploy.
+4. Create the directory and `secrets.env` for new stacks that need one. Also move
+   the directories you took out of `STACK_ROOT` back to their original place, before `run`.
+5. `sudo gitmops run` deploys them.
+
+On an empty host `adopt` finds nothing to take over, but it fetches the repository,
+so that `dry-run` works.
+
+### Day to day
+
+Change a stack in Git, then start `gitmops run`. Only changed stacks are restarted,
+one after the other. `run` exits with 1 if a deployment failed.
+
+- **Look into it:** `journalctl -t gitmops` has one line per event, `gitmops status`
+  the current state. [docs/state.md](docs/state.md) explains each status.
+- **Traefik:** a change to the Traefik stack takes it down for a moment, and with it
+  the access to everything behind it.
+- **Removed stacks:** a stack that leaves the repository keeps running and is
+  reported as `orphan`. Stopping it and cleaning up is up to you.
+- **Monitoring:** `check_gitmops` reports failed stacks and missing runs, see
+  [docs/icinga.md](docs/icinga.md).
 
 ## Stacks
 
@@ -29,7 +155,10 @@ Each stack is `hosts/<host>/<stack>/container.conf/` in the stacks repository,
 with `docker-compose.yml` and `production.yml`. Both are required. If there is
 nothing to override, commit an empty `production.yml`.
 
-Compose runs with `/srv/docker/<stack>` as the project directory, so relative
+[tests/fixtures/stacks-repo](tests/fixtures/stacks-repo/) is an example of a whole
+stacks repository, with a `renovate.json` for image updates. Use it as a template.
+
+Compose runs with `$STACK_ROOT/<stack>` as the project directory, so relative
 paths such as `./data` start there. The project always gets the name of the stack
 without dots. A `name:` in the Compose files or `COMPOSE_PROJECT_NAME` is ignored,
 and two stacks whose names differ only in dots are refused. So is a deployment if
@@ -88,20 +217,12 @@ exported there wins over both files.
 Do not edit `secrets.env` while gitmops deploys the stack: every Compose call reads
 the file again, but the check for unset variables runs only once, at the start.
 
-## Requirements
-
-- Developed on Debian 13; needs bash 4.4 or newer.
-- git, jq, flock (util-linux), logger, hostname and stat (coreutils).
-- For deployments: Docker with the Compose v2 plugin, and rsync.
-- Planned: curl (for the optional Pushover notifications).
-
 ## Security
 
-gitmops is designed to run as root. Anyone who
-can modify the branch gitmops follows (directly or through an accepted pull
-request) can effectively execute commands as root on the hosts. See
-[SECURITY.md](SECURITY.md) for the trust model and how to report
-vulnerabilities.
+gitmops is designed to run as root. Anyone who can modify the branch gitmops
+follows (directly or through an accepted pull request) can effectively execute
+commands as root on the hosts. See [SECURITY.md](SECURITY.md) for the trust model
+and how to report vulnerabilities.
 
 ## License
 
