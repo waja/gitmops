@@ -13,6 +13,7 @@ hosts/<host>/<stack>/container.conf/
     production.yml       required, may be empty
     .env                 optional, non-secret values only
 renovate.json
+.gitleaks.toml, .githooks/, .github/   secret check, see below
 ```
 
 `<host>` is the output of `hostname -s` (or `HOST_NAME` in `gitmops.conf`). A host
@@ -56,6 +57,61 @@ MARIADB_ROOT_PASSWORD=...
 
 Do not commit secrets in `.env`.
 
+## Secret check
+
+[gitleaks](https://github.com/gitleaks/gitleaks) looks for passwords and keys, twice:
+
+- `.githooks/pre-commit` refuses the commit, before anything leaves your machine.
+- `.github/workflows/check.yml` checks every push, in case the hook was missing or
+  skipped. By then the secret is already on GitHub. It uses the rules of the pushed
+  branch, so look closely at changes to `.gitleaks.toml`, `.gitleaksignore` and
+  `.github/` before you merge them.
+
+Install gitleaks 8.30.1 from its
+[releases](https://github.com/gitleaks/gitleaks/releases), then enable the hook once
+per clone. Git never does that by itself:
+
+```
+git config core.hooksPath .githooks
+```
+
+Check a stack before you copy it here. Run this in your clone; it prints file and
+line, not the values:
+
+```
+gitleaks dir --config .gitleaks.toml --redact \
+  --report-format template --report-template .githooks/report.tmpl --report-path - \
+  /srv/docker/<stack>/container.conf
+```
+
+`.gitleaks.toml` goes by names: any value of a variable with `PASS`, `SECRET`,
+`TOKEN`, `KEY` or the like in its name is refused. So:
+
+- A password in a variable with a harmless name, such as `DB_LOGIN`, is **not**
+  found unless it looks like a known key. The same goes for `true` as a value, and for values that contain `false`
+  or end in `null`, which gitleaks always lets through. After an option such as
+  `--password`, a separate value that starts with `-` counts as the next option. Read
+  every file before its first commit.
+- `KEYCLOAK_URL` is a false alarm. Append `# gitleaks:allow` to such a line.
+
+### If the CI check finds something
+
+1. Change that password or key first. It has left your machine, so treat it as known
+   to others. This is the only step that really helps.
+2. Move the new value to `secrets.env`. Deleting the line does not make the check
+   pass, it reads the history as well.
+3. Add the `Fingerprint` from the report to a file `.gitleaksignore`. That **only
+   hides the finding**. The old value stays in the Git history, readable for everyone
+   with access to the repository.
+
+Removing it from the history is a separate step and rarely needed once the old value
+is worthless. It means rewriting all commits since then with a tool like
+[git-filter-repo](https://github.com/newren/git-filter-repo) and a force push.
+Existing clones and GitHub itself can still hold the old commits, see
+[GitHub's instructions](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository).
+gitmops only fast-forwards, so every host then reports `fetch_failed` until you
+delete its local clone (`/var/lib/gitmops/repo`); the next run clones again.
+
 ## Image versions and Renovate
 
 The tag of an image and the Watchtower label decide where its updates come from:
@@ -82,10 +138,10 @@ release can break something. With `latest`, major versions arrive the same way.
 
 Two things to know before you rely on automatic merging:
 
-- Renovate only merges a branch with at least one passing status check. This example
-  has none. Add a CI job to your repository, or set `"ignoreTests": true` if you
-  accept merges without any check. On GitHub, also make the check required for the
-  branch. Otherwise GitHub can merge before it has finished, or although it failed.
+- Renovate only merges a branch with at least one passing status check. The secret
+  check above is one, but it says nothing about whether the new image works. On
+  GitHub, also make the check `secrets` required for the branch. Otherwise GitHub can
+  merge before it has finished, or although it failed.
 - The age of a release is only known for images on Docker Hub. Patch updates from
   other registries, such as `ghcr.io`, stay pending in Renovate's dependency
   dashboard until you approve them.
