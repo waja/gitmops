@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+services:
+  mariadb:
+    image: mariadb:13.1.2
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: app
+      MARIADB_USER: app
+    # Lives only on the host, next to container.conf/. It has to set
+    # MARIADB_PASSWORD and MARIADB_ROOT_PASSWORD.
+    env_file:
+      - path: secrets.env
+        required: false
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - ./data/mariadb:/var/lib/mysql

@@ -68,6 +68,7 @@ renovate.json
 - `<hostname>` ist `hostname -s` des jeweiligen Hosts. Jeder Host sieht nur sein Unterverzeichnis.
 - **Secrets stehen nicht im Repo.** Sie liegen lokal in `/srv/docker/<stack>/secrets.env` (root:root, 0600) und werden in Compose per `env_file` mit `required: false` eingebunden. Existiert die Datei, gibt der Reconciler sie zusätzlich nach `.env` als `--env-file` an Compose, damit auch Platzhalter wie `${MYSQL_PASSWORD}` gefüllt werden. Er schreibt sie nie. SOPS/age bleibt eine spätere Option.
 - Image-Tags sind **exakt gepinnt** (z. B. `traefik:3.8.2`). Renovate hebt sie an. Watchtower bleibt nur für unkritische, zustandslose Container per Opt-in-Label (`WATCHTOWER_LABEL_ENABLE=true`).
+- Ausnahme von der Pin-Regel: Container mit dem Watchtower-Label dürfen bewegliche Tags ohne Patch-Version nutzen (z. B. `traefik:v3.8`), die Patches holt dann Watchtower.
 
 ## Anforderungen an den Reconciler (`bin/gitmops`)
 

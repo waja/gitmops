@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+services:
+  traefik:
+    # Moving tag: Watchtower installs every 3.8.x release.
+    image: traefik:v3.8
+    restart: unless-stopped
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+    command:
+      - --ping=true
+      - --entrypoints.web.address=:80
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=proxy
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - proxy
+
+# Created by this stack, used as an external network by the others.
+networks:
+  proxy:
+    name: proxy
