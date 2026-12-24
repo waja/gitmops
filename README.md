@@ -62,6 +62,12 @@ To move a stack, move the lines with secrets from `container.conf/.env` to
   `secrets.env` to its `env_file` list.
 - Put values with a dollar sign in single quotes, as in `.env`.
 
+If a variable is not set, Compose only warns and uses an empty value. gitmops
+stops instead: the stack becomes `invalid` and nothing is restarted. Write `NAME=`
+into `.env` if a variable may be empty. gitmops recognizes this by the text of the
+warning. Before it deploys, it checks that the installed Compose still writes that
+text, and otherwise deploys nothing.
+
 With a `secrets.env`, gitmops leaves the details out when `pull`, `down` or `up`
 fails, because they can quote values from the Compose files. Run the command by
 hand to see them.
@@ -78,6 +84,8 @@ docker compose -p <stack> -f docker-compose.yml -f container.conf/production.yml
 Compose stops if one of the files does not exist: name only those that the stack has,
 and do not set this for all stacks. Use a fresh shell, because a variable that is
 exported there wins over both files.
+Do not edit `secrets.env` while gitmops deploys the stack: every Compose call reads
+the file again, but the check for unset variables runs only once, at the start.
 
 ## Requirements
 

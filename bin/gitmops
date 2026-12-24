@@ -921,6 +921,44 @@ config_error() {
   fi
 }
 
+# Compose has no exit code or machine-readable output for variables that are not
+# set: "config --variables" does not tell ${VAR} from ${VAR:-}, and does not see
+# variables used in the env files. So the text of the warning has to do, and
+# check_unset_warning makes sure that this compose still writes it.
+UNSET_WARNING="variable is not set"
+UNSET_WARNING_RE='The \\"([A-Za-z0-9_]+)\\" '$UNSET_WARNING
+
+# Let compose read a file and an env file that each use a variable that is not
+# set. If it does not warn as expected, nothing may be deployed: a stack could
+# start with an empty password.
+check_unset_warning() {
+  local out name
+  # shellcheck disable=SC2016 # compose expands these, not the shell
+  out=$(compose --project-directory / -p gitmops-check --env-file <(echo 'X=$GITMOPS_CHECK_ENV') -f - config -q \
+    2>&1 <<<'services: {check: {image: "check:${GITMOPS_CHECK_YAML}"}}') || true
+  for name in GITMOPS_CHECK_ENV GITMOPS_CHECK_YAML; do
+    [[ $out == *"The \\\"$name\\\" $UNSET_WARNING"* ]] ||
+      die "this docker compose does not warn about unset variables in the known way, deploying nothing (a stack could start with an empty password)"
+  done
+}
+
+# unset_variables STACK OUTPUT: if compose warned in OUTPUT that variables are not
+# set, print what to do about it. Compose itself would go on with empty values, for
+# example an empty password. A name is only shown if the YAML files use it: for an
+# unquoted "$" in a password, compose takes the rest of the password for a name.
+unset_variables() {
+  local dir name shown=""
+  dir=$(stack_dir "$1")/container.conf
+  [[ $2 == *"$UNSET_WARNING"* ]] || return 0
+  while IFS= read -r name; do
+    if [[ $name =~ $UNSET_WARNING_RE ]] && name=${BASH_REMATCH[1]} && [[ " $shown " != *" $name "* ]] &&
+      grep -qE "\\\$\\{?$name([^A-Za-z0-9_]|\$)" "$dir/docker-compose.yml" "$dir/production.yml"; then
+      shown+="${shown:+ }$name"
+    fi
+  done <<<"$2"
+  echo "variable not set: ${shown:-(name not shown, it may be part of a secret)}; set it in .env or secrets.env (NAME= if it may be empty), and put values with a dollar sign in single quotes"
+}
+
 # fail_stack STACK STATUS COMMIT REASON [FAILED_TREE]: counts in the caller's
 # "failures" (dynamic scope).
 fail_stack() {
@@ -955,8 +993,12 @@ deploy_stack() {
   fi
   # Decided once, see dc.
   [[ ! -e $(stack_dir "$stack")/secrets.env ]] || secrets=1
-  if ! dc "$stack" config -q >/dev/null 2>&1; then
+  if out=$(dc "$stack" config -q 2>&1); then
+    out=$(unset_variables "$stack" "$out")
+  else
     out=$(config_error "$stack")
+  fi
+  if [[ -n $out ]]; then
     fail_stack "$stack" invalid "$commit" "nothing restarted: $out"
     revert_stack_files "$stack" || true
     return 0
@@ -1071,6 +1113,7 @@ check_deploy_tools() {
     command -v "$t" >/dev/null 2>&1 || die "missing required tool for deploying: $t"
   done
   compose version </dev/null >/dev/null 2>&1 || die "docker compose (v2 plugin) does not work"
+  check_unset_warning
 }
 
 cmd_run() {

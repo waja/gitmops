@@ -61,7 +61,7 @@ change() {
   echo 'WAIT_TIMEOUT=7' >>"$T/gitmops.conf"
   COMPOSE_PROJECT_NAME=other gm run
   p="app compose --project-directory $d -p app -f $d/container.conf/docker-compose.yml -f $d/container.conf/production.yml"
-  [ "$(grep -v -e 'compose version$' -e '^- ps ' "$DOCKER_LOG")" = "$p config -q
+  [ "$(grep -v -e 'compose version$' -e '^stdin ' -e '^- ps ' "$DOCKER_LOG")" = "$p config -q
 $p pull --quiet
 $p down --remove-orphans
 $p up -d --wait --wait-timeout 7" ]
@@ -170,6 +170,16 @@ HOOK
   [ "$status" -eq 1 ]
 }
 
+# warn_unset NAME...: "config" succeeds, but warns like compose about unset variables
+warn_unset() {
+  {
+    echo '#!/usr/bin/env bash'
+    echo '[[ $2 == config ]] || exit 0'
+    printf 'echo '\''time="x" level=warning msg="The \\"%s\\" variable is not set. Defaulting to a blank string."'\'' >&2\n' "$@"
+  } >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+}
+
 @test "secrets.env is passed to every compose call, after .env" {
   d=$STACK_ROOT/app
   mkdir -p "$d"
@@ -225,6 +235,52 @@ HOOK
   [ "$status" -eq 1 ]
   [ "$(grep -c secrets.env "$DOCKER_LOG")" -eq 1 ]
   [[ $(tail -n 1 "$DOCKER_LOG") == *"--env-file /dev/null config"* ]]
+}
+
+@test "a variable that is not set makes the stack invalid, nothing is restarted" {
+  deployed app
+  change app 'image: ${DB_PASSWORD} $TAG'
+  warn_unset DB_PASSWORD DB_PASSWORD TAG
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack app: invalid: nothing restarted: variable not set: DB_PASSWORD TAG; "* ]]
+  [ "$(calls)" = "app:config" ]
+  [ "$(live app)" = v1 ]
+  [ "$(field app status)" = invalid ]
+  # tried again as soon as the variable is there
+  rm "$DOCKER_MOCK_DIR/hook"
+  gm run
+  [ "$(field app status)" = ok ]
+}
+
+@test "nothing is deployed if compose does not warn about unset variables as expected" {
+  deployed app
+  change app v2
+  # no warning at all, another wording, only one of the two places
+  for text in "" 'level=warning msg="GITMOPS_CHECK_ENV and GITMOPS_CHECK_YAML are undefined"' \
+    'msg="The \"GITMOPS_CHECK_YAML\" variable is not set. Defaulting to a blank string."'; do
+    echo "$text" >"$DOCKER_MOCK_DIR/stdin.err"
+    run gm run
+    [ "$status" -eq 1 ]
+    [[ $output == *"does not warn about unset variables in the known way, deploying nothing"* ]]
+    [ -z "$(calls)" ]
+    [ "$(live app)" = v1 ]
+  done
+  rm "$DOCKER_MOCK_DIR/stdin.err"
+  gm run
+  [ "$(live app)" = v2 ]
+}
+
+@test "an unset name that the compose files do not use is not shown" {
+  deployed app
+  change app 'image: ${hunter2_and_more}'
+  warn_unset hunter2
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"variable not set: (name not shown"* ]]
+  [[ $output != *hunter2* ]]
+  run grep hunter2 "$LOGGER_LOG"
+  [ "$status" -eq 1 ]
 }
 
 @test "warnings of compose are left out of the reason, they can quote a part of a password" {
