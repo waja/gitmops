@@ -801,17 +801,29 @@ same_project() {
   done <<<"$listing"
 }
 
+# compose ARGS...: docker compose with a clean environment. A variable of the caller
+# would win over .env, even an empty one, and hide that a stack does not set it. Only pass on what docker itself needs to find its plugins and daemon.
+# No child may keep the lock.
+compose() {
+  local v
+  local -a vars=()
+  for v in PATH HOME DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_API_VERSION; do
+    [[ -z ${!v+x} ]] || vars+=("$v=${!v}")
+  done
+  env -i "${vars[@]}" docker compose "$@" 9>&-
+}
+
 # dc STACK ARGS...: docker compose for one stack. The project directory is the
 # stack directory, as if started by hand there. Without it compose would take
 # container.conf, and ./data would point into it. The project name is always the
 # stack's: a "name:" in the files or COMPOSE_PROJECT_NAME could otherwise hit
-# another stack. No child may read our stdin or keep the lock.
+# another stack. No child may read our stdin.
 dc() {
   local stack=$1 dir
   dir=$(stack_dir "$stack")
   shift
-  docker compose --project-directory "$dir" -p "$(project_name "$stack")" \
-    -f "$dir/container.conf/docker-compose.yml" -f "$dir/container.conf/production.yml" "$@" </dev/null 9>&-
+  compose --project-directory "$dir" -p "$(project_name "$stack")" \
+    -f "$dir/container.conf/docker-compose.yml" -f "$dir/container.conf/production.yml" "$@" </dev/null
 }
 
 # Print why the containers on this host rule out a deployment, nothing if they do
@@ -1022,7 +1034,7 @@ check_deploy_tools() {
   for t in docker rsync; do
     command -v "$t" >/dev/null 2>&1 || die "missing required tool for deploying: $t"
   done
-  docker compose version </dev/null >/dev/null 2>&1 9>&- || die "docker compose (v2 plugin) does not work"
+  compose version </dev/null >/dev/null 2>&1 || die "docker compose (v2 plugin) does not work"
 }
 
 cmd_run() {

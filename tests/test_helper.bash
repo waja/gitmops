@@ -34,11 +34,18 @@ setup() {
   mopstest_root /tmp/mopstest
   T=$(mktemp -d -p /tmp/mopstest)
   export T
-  export PATH="$BATS_TEST_DIRNAME/mocks:$PATH"
+  export PATH="$T/mocks:$BATS_TEST_DIRNAME/mocks:$PATH"
   export LOGGER_LOG="$T/journal.log"
   export DOCKER_LOG="$T/docker.log"
   export DOCKER_MOCK_DIR="$T/docker-mock"
-  mkdir -p "$DOCKER_MOCK_DIR"
+  mkdir -p "$DOCKER_MOCK_DIR" "$T/mocks"
+  # gitmops calls compose with a clean environment, so the mock needs its paths from here.
+  cat >"$T/mocks/docker" <<FAKE
+#!/usr/bin/env bash
+export DOCKER_LOG="$DOCKER_LOG" DOCKER_MOCK_DIR="$DOCKER_MOCK_DIR"
+exec $(printf '%q' "$BATS_TEST_DIRNAME/mocks/docker") "\$@"
+FAKE
+  chmod +x "$T/mocks/docker"
   : >"$DOCKER_LOG"
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.org
   export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.org

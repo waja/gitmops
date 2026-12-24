@@ -170,6 +170,16 @@ HOOK
   [ "$status" -eq 1 ]
 }
 
+@test "of the caller's variables only those for docker itself reach compose" {
+  add_stack app
+  commit_push init
+  # shellcheck disable=SC2016 # for the hook
+  printf '#!/usr/bin/env bash\n[[ $1 == - ]] || echo "${COMPOSE_ENV_FILES-unset} ${DB_PASSWORD-unset} $DOCKER_HOST $DOCKER_TLS $HOME" >>"%s"\n' "$T/seen" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  COMPOSE_ENV_FILES=other.env DB_PASSWORD="" DOCKER_HOST=unix:///x.sock DOCKER_TLS=1 HOME=/home/x gm run
+  [ "$(sort -u "$T/seen")" = "unset unset unix:///x.sock 1 /home/x" ]
+}
+
 @test "warnings of compose are left out of the reason, they can quote a part of a password" {
   deployed app
   change app v2
