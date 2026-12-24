@@ -203,16 +203,21 @@ fails, because they can quote values from the Compose files. Run the command by
 hand to see them.
 
 A changed `secrets.env` does not trigger a deployment, because nothing changes in
-Git. Restart the stack yourself then. By hand, Compose reads only `.env`, so name
-both files, in the stack directory. `-p` takes the stack name without dots:
+Git. Restart the stack yourself then, in the stack directory. The command names the
+same files as gitmops does. `-p` takes the project name the stack runs under, as shown
+by `docker compose ls`:
 
 ```sh
-export COMPOSE_ENV_FILES=.env,secrets.env
-docker compose -p <stack> -f docker-compose.yml -f container.conf/production.yml up -d
+docker compose --project-directory . -p <project> \
+  --env-file container.conf/.env --env-file secrets.env \
+  -f container.conf/docker-compose.yml -f container.conf/production.yml up -d
 ```
 
-Compose stops if one of the files does not exist: name only those that the stack has,
-and do not set this for all stacks. Use a fresh shell, because a variable that is
+After a deployment by gitmops that is the stack name without dots, but an adopted stack
+can run under another name. With a wrong name, Compose starts a second project from the
+same files, next to the running one and with the same data.
+Compose stops if one of the files does not exist: leave out the `--env-file` of a
+file that the stack does not have. Use a fresh shell, because a variable that is
 exported there wins over both files.
 Do not edit `secrets.env` while gitmops deploys the stack: every Compose call reads
 the file again, but the check for unset variables runs only once, at the start.
