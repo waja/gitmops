@@ -76,7 +76,7 @@ compose() {
 }
 
 @test "the mock is found before any real docker" {
-  [ "$(command -v docker)" = "$BATS_TEST_DIRNAME/mocks/docker" ]
+  [ "$(command -v docker)" = "$T/mocks/docker" ]
 }
 
 @test "an unknown option before the subcommand fails loudly" {

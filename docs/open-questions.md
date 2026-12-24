@@ -64,12 +64,6 @@ repository; what is not in there is never touched.
    and the local config maps a stack name to another directory below
    `STACK_ROOT`. In the code only `stack_dir` knows the path. The checks for
    symlinks would have to cover the extra level.
-2. **Secrets used for interpolation.** The instances keep passwords in
-   `container.conf/.env`, for `${MYSQL_PASSWORD}` in the compose file. They must
-   not be committed, and a sync deletes files that are not in the repository.
-   `env_file` does not help, it only sets variables inside the container.
-   Proposal: also pass `secrets.env` to compose as an `--env-file`. This
-   concerns every stack with secrets in `.env`.
-3. **Shared compose file.** The instances link to one `docker-compose.yml`
+2. **Shared compose file.** The instances link to one `docker-compose.yml`
    outside their directory. The sync does not copy such links. Proposal: one
    copy per instance in the stacks repository.

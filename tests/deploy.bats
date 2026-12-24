@@ -6,7 +6,7 @@ load test_helper
 
 # calls [STACK]: the compose subcommands so far, "stack:subcommand" in order
 calls() {
-  sed -nE 's/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)? ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
+  sed -nE 's/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)* ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
     { grep "^${1:-.*}:" || true; } | paste -sd' '
 }
 
@@ -61,7 +61,7 @@ change() {
   echo 'WAIT_TIMEOUT=7' >>"$T/gitmops.conf"
   COMPOSE_PROJECT_NAME=other gm run
   p="app compose --project-directory $d -p app -f $d/container.conf/docker-compose.yml -f $d/container.conf/production.yml"
-  [ "$(grep -v -e 'compose version$' -e '^- ps ' "$DOCKER_LOG")" = "$p config -q
+  [ "$(grep -v -e 'compose version$' -e '^stdin ' -e '^- ps ' "$DOCKER_LOG")" = "$p config -q
 $p pull --quiet
 $p down --remove-orphans
 $p up -d --wait --wait-timeout 7" ]
@@ -170,6 +170,119 @@ HOOK
   [ "$status" -eq 1 ]
 }
 
+# warn_unset NAME...: "config" succeeds, but warns like compose about unset variables
+warn_unset() {
+  {
+    echo '#!/usr/bin/env bash'
+    echo '[[ $2 == config ]] || exit 0'
+    printf 'echo '\''time="x" level=warning msg="The \\"%s\\" variable is not set. Defaulting to a blank string."'\'' >&2\n' "$@"
+  } >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+}
+
+@test "secrets.env is passed to every compose call, after .env" {
+  d=$STACK_ROOT/app
+  mkdir -p "$d"
+  echo PW=hunter2 >"$d/secrets.env"
+  add_stack app
+  echo TAG=1 >"$WORK/hosts/host01/app/container.conf/.env"
+  commit_push init
+  COMPOSE_ENV_FILES=other.env gm run
+  [ "$(calls)" = "app:config app:pull app:down app:up" ]
+  [ "$(grep -c -- "production.yml --env-file $d/.env --env-file $d/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 4 ]
+  # without .env in the repo only secrets.env is left
+  git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
+  commit_push "drop .env"
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(grep -c -- "production.yml --env-file $d/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 4 ]
+}
+
+@test "of the caller's variables only those for docker itself reach compose" {
+  add_stack app
+  commit_push init
+  # shellcheck disable=SC2016 # for the hook
+  printf '#!/usr/bin/env bash\n[[ $1 == - ]] || echo "${COMPOSE_ENV_FILES-unset} ${DB_PASSWORD-unset} $DOCKER_HOST $DOCKER_TLS $HOME" >>"%s"\n' "$T/seen" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  COMPOSE_ENV_FILES=other.env DB_PASSWORD="" DOCKER_HOST=unix:///x.sock DOCKER_TLS=1 HOME=/home/x gm run
+  [ "$(sort -u "$T/seen")" = "unset unset unix:///x.sock 1 /home/x" ]
+}
+
+@test "secrets.env that goes away during a deployment: still passed on, and errors stay hidden" {
+  deployed app
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  change app v2
+  docker_script app up 1
+  echo 'no such file: "/dev/hunter2"' >"$DOCKER_MOCK_DIR/app.up.err"
+  # shellcheck disable=SC2016 # for the hook
+  printf '#!/usr/bin/env bash\n[[ $2 != pull ]] || rm "%s"\n' "$STACK_ROOT/app/secrets.env" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  run gm run
+  [ "$status" -eq 1 ]
+  [ ! -e "$STACK_ROOT/app/secrets.env" ]
+  [ "$(grep -c -- "--env-file $STACK_ROOT/app/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 4 ]
+  [[ $output == *"docker compose up: (details not shown"* ]]
+  run grep -r hunter2 "$LOGGER_LOG" "$STATE_DIR/state"
+  [ "$status" -eq 1 ]
+}
+
+@test "the call for a safe config error does not get secrets.env" {
+  deployed app
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  change app v2
+  docker_script app config 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(grep -c secrets.env "$DOCKER_LOG")" -eq 1 ]
+  [[ $(tail -n 1 "$DOCKER_LOG") == *"--env-file /dev/null config"* ]]
+}
+
+@test "a variable that is not set makes the stack invalid, nothing is restarted" {
+  deployed app
+  change app 'image: ${DB_PASSWORD} $TAG'
+  warn_unset DB_PASSWORD DB_PASSWORD TAG
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack app: invalid: nothing restarted: variable not set: DB_PASSWORD TAG; "* ]]
+  [ "$(calls)" = "app:config" ]
+  [ "$(live app)" = v1 ]
+  [ "$(field app status)" = invalid ]
+  # tried again as soon as the variable is there
+  rm "$DOCKER_MOCK_DIR/hook"
+  gm run
+  [ "$(field app status)" = ok ]
+}
+
+@test "nothing is deployed if compose does not warn about unset variables as expected" {
+  deployed app
+  change app v2
+  # no warning at all, another wording, only one of the two places
+  for text in "" 'level=warning msg="GITMOPS_CHECK_ENV and GITMOPS_CHECK_YAML are undefined"' \
+    'msg="The \"GITMOPS_CHECK_YAML\" variable is not set. Defaulting to a blank string."'; do
+    echo "$text" >"$DOCKER_MOCK_DIR/stdin.err"
+    run gm run
+    [ "$status" -eq 1 ]
+    [[ $output == *"does not warn about unset variables in the known way, deploying nothing"* ]]
+    [ -z "$(calls)" ]
+    [ "$(live app)" = v1 ]
+  done
+  rm "$DOCKER_MOCK_DIR/stdin.err"
+  gm run
+  [ "$(live app)" = v2 ]
+}
+
+@test "an unset name that the compose files do not use is not shown" {
+  deployed app
+  change app 'image: ${hunter2_and_more}'
+  warn_unset hunter2
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"variable not set: (name not shown"* ]]
+  [[ $output != *hunter2* ]]
+  run grep hunter2 "$LOGGER_LOG"
+  [ "$status" -eq 1 ]
+}
+
 @test "warnings of compose are left out of the reason, they can quote a part of a password" {
   deployed app
   change app v2
@@ -178,6 +291,25 @@ HOOK
   run gm run
   [[ $output == *"no such image"* ]]
   [[ $output != *hunter2* ]]
+}
+
+@test "with secrets.env, errors of pull, down and up are not shown" {
+  deployed app
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  n=2
+  for sub in pull down up; do
+    change app "v$n"
+    n=$((n + 1))
+    docker_script app "$sub" 1
+    printf '%s\n' 'no such file: "/dev/hunter2"' "container app-hunter2-1 is unhealthy" >"$DOCKER_MOCK_DIR/app.$sub.err"
+    run gm run
+    [ "$status" -eq 1 ]
+    [[ $output == *"docker compose $sub: a container is unhealthy (details not shown"* ]]
+    [[ $output != *hunter2* ]]
+    docker_script app "$sub" 0
+  done
+  run grep -r hunter2 "$LOGGER_LOG" "$STATE_DIR/state"
+  [ "$status" -eq 1 ]
 }
 
 @test "two stacks with the same compose project name are refused, also if one is unchanged" {

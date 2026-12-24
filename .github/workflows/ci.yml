@@ -20,6 +20,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    env:
+      # tests/compose.bats fails instead of being skipped if this is not the version it runs.
+      MOPSTEST_COMPOSE_VERSION: 5.8.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,6 +48,17 @@ jobs:
           sudo install -m 0755 "$shfmt_bin" /usr/local/bin/shfmt
           tar -xzf "$actionlint_tgz" actionlint
           sudo install -m 0755 actionlint /usr/local/bin/actionlint
+
+      # In the home directory it wins over the version that comes with the runner.
+      - name: Install docker compose
+        env:
+          COMPOSE_SHA256: cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/docker/compose/releases/download/v${MOPSTEST_COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  docker-compose-linux-x86_64" | sha256sum -c -
+          mkdir -p ~/.docker/cli-plugins
+          install -m 0755 docker-compose-linux-x86_64 ~/.docker/cli-plugins/docker-compose
 
       - name: shellcheck
         run: |

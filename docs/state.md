@@ -93,7 +93,7 @@ form as invalid.
 
 | Step that fails | Status | Host |
 | --- | --- | --- |
-| no `production.yml` in the repo, two stacks with the same project name, `config`, existing containers under another project name or from another directory | `invalid` | previous files*, nothing restarted |
+| no `production.yml` in the repo, two stacks with the same project name, `config`, a variable that is not set, existing containers under another project name or from another directory | `invalid` | previous files*, nothing restarted |
 | copying the files or a link | `sync_failed` | previous files*, nothing restarted |
 | `pull` | `pull_failed` | previous files*, nothing restarted |
 | `down`, `up --wait` | `failed` | new files, the stack may be down (no rollback yet) |
