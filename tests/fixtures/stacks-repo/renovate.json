@@ -1,0 +1,34 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "docker-compose": {
+    "managerFilePatterns": [
+      "/(^|/)container\\.conf/production\\.ya?ml$/"
+    ]
+  },
+  "packageRules": [
+    {
+      "description": "Merge patch updates automatically once they are 2 days old",
+      "matchManagers": [
+        "docker-compose"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "minimumReleaseAge": "2 days",
+      "automerge": true
+    },
+    {
+      "description": "Never merge database images automatically. Keep this rule last",
+      "matchManagers": [
+        "docker-compose"
+      ],
+      "matchPackageNames": [
+        "/(^|/)(mariadb|mysql|percona|postgres|postgis|pgvector|timescaledb|mongo|redis|valkey|influxdb|elasticsearch|opensearch|clickhouse|couchdb)[^/]*$/"
+      ],
+      "automerge": false
+    }
+  ]
+}
