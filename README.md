@@ -108,6 +108,9 @@ ones have no effect yet.
 
 ### First run
 
+Run the Docker commands below against the same daemon as gitmops, as described at the
+start of [Move a stack to another host](#move-a-stack-to-another-host).
+
 1. For stacks that already run on the host, make sure that `container.conf/` is the
    same there and in the repository, and that the containers were started with these
    files. `adopt` checks neither, and it fetches the repository first: do not merge
@@ -117,10 +120,27 @@ ones have no effect yet.
    from `$STACK_ROOT/<stack>/`, so their data has to be in the intended place below that
    directory. `adopt` does not check this. `docker inspect <container>` shows under
    `Mounts` which directories are in use. If a stack was started in `container.conf/`,
-   `./data` is `container.conf/data`, and a deployment would delete it. Take such a
-   stack down, move the data of every relative bind mount and check that it is complete.
-   Only then start the stack again, with the command from [Secrets](#secrets), and
-   adopt it.
+   `./data` is `container.conf/data`, and a deployment would delete it. Note the project
+   name of such a stack from `docker compose ls`, which no longer lists it once it is
+   down. Take it down with that name, move the data of every relative bind mount and
+   check that it is complete.
+
+   Look up the project name of the other stacks with `docker compose ls` as well. If it
+   is not the stack name without dots, gitmops refuses to deploy the next change, and
+   named volumes would be empty under the new name. Take such a stack down with its old
+   project name.
+
+   While the stacks still run, write down the volumes of every one of them with the
+   command in step 3 of [Move a stack to another host](#move-a-stack-to-another-host).
+   One without a name starts empty after the next `down`, and `adopt` does not check
+   this: gitmops takes the stack down for its first change. If you need the data, take
+   the stack down now, too, and give the volume a name in the Compose files, in the
+   repository and in `container.conf/`.
+
+   For every stack you took down, copy the data of the volumes that got a new name as in
+   [Named volumes](#named-volumes), with this host as source and destination. Then start
+   it again, with the command from [Secrets](#secrets) and the stack name without dots
+   for `-p`, before you adopt it.
 2. `sudo gitmops adopt` takes them over without a restart. It prints `adopted <stack>`
    for each of them, and `skipped <stack>` for those that are not on the host yet. It
    only looks for the directory `$STACK_ROOT/<stack>`, so do not create one for a new
@@ -144,13 +164,219 @@ one after the other. `run` exits with 1 if a deployment failed.
   the current state. [docs/state.md](docs/state.md) explains each status.
 - **Traefik:** a change to the Traefik stack takes it down for a moment, and with it
   the access to everything behind it.
-- **Removed stacks:** a stack that leaves the repository keeps running and is
-  reported as `orphan`. Stopping it and cleaning up is up to you. Once it is down,
-  also delete `/var/lib/gitmops/state/<stack>.json` (below `STATE_DIR`). Otherwise it
-  stays an `orphan`, and if the same version returns to the repository, gitmops takes
-  it for deployed and does not start it.
+- **Removed stacks:** a stack that leaves the repository keeps running and is reported
+  as `orphan`. Stopping it and cleaning up is up to you. Once it is down, also delete
+  its state file. Otherwise it stays an `orphan`, and if the same version returns to the
+  repository, gitmops takes it for deployed and does not start it. This waits for a run
+  that is still active, and deletes the file only if the stack is still an `orphan` then
+  and has no containers left, running or stopped. An adopted stack can have another
+  project name, so it also looks for containers that were started from the directory of
+  the stack, and lists what it finds. Run it in a root shell (`sudo -i`),
+  `/var/lib/gitmops` is the default of `STATE_DIR` and `/srv/docker` that of
+  `STACK_ROOT`:
+
+  ```sh
+  cd /var/lib/gitmops
+  flock gitmops.lock sh -c \
+    'jq -e ".status == \"orphan\"" state/<stack>.json &&
+     p=com.docker.compose.project d=$(realpath -m /srv/docker/<stack>) &&
+     all=$(docker ps -a --format "{{.Label \"$p\"}} {{.Label \"$p.working_dir\"}}") &&
+     ! echo "$all" | while read -r name dir; do
+       case $name:$(realpath -m "${dir:-/}") in
+         "<stack without dots>":* | *:"$d" | *:"$d/container.conf") echo "still there: $name $dir" ;;
+       esac
+     done | grep . && rm state/<stack>.json'
+  ```
+
 - **Monitoring:** `check_gitmops` reports failed stacks and missing runs, see
   [docs/icinga.md](docs/icinga.md).
+
+### Move a stack to another host
+
+gitmops moves no data. The stack is down from step 3 to step 6.
+
+gitmops only deploys to the Docker daemon on its own host, reached through a local
+socket. With any other endpoint in `DOCKER_HOST`, `DOCKER_CONTEXT` or the current context
+it deploys nothing: bind mounts and `secrets.env` would be on the wrong machine. So copy
+and compare all data on the two hosts themselves.
+
+Run all Docker commands in a root shell (`sudo -i`), so that they reach the same daemon as
+gitmops. If `gitmops.conf` or the systemd unit sets Docker variables, for example for a
+second daemon on the host, export the same ones there. For the unit,
+`systemctl show -p Environment -p EnvironmentFiles gitmops.service` prints the variables
+set in it and the paths of its environment files, but not what is in these files: look
+for Docker variables there too.
+
+1. Set up gitmops on the new host, including `gitmops adopt`. Do that before the stack
+   has a directory there: `adopt` would record it as deployed. If the stack ran on this
+   host before, make sure that it is down, run `gitmops run` there once, so that it is
+   recorded as an `orphan`, and delete its old state file as described for removed
+   stacks above. Look for `/var/lib/gitmops/inflight/<stack>` (below
+   `STATE_DIR`) as well: this marker is left by a deployment that did not succeed, and
+   gitmops may refuse to start the stack because of it. Check the old `container.conf/`
+   and its copy in `backups/<stack>/`, and delete the marker only if you do not need
+   gitmops to restore them.
+2. Suspend gitmops on both hosts, on the new one until step 6 and on the old one until
+   step 7. Otherwise a change in Git could start the stack again while you copy:
+
+   ```sh
+   sudo systemctl disable --now gitmops.timer
+   sudo flock /var/lib/gitmops/gitmops.lock true
+   ```
+
+   The second command waits for a run that is still active. `/var/lib/gitmops` is the
+   default of `STATE_DIR`: if `gitmops.conf` sets another directory, use that one, or
+   the command waits for nothing. Do not start `gitmops run` by hand either.
+3. On the old host, look up the project name of the stack with `docker compose ls`. An
+   adopted stack can run under a name other than its own, `adopt` does not check that.
+   Write down the volumes of its containers, as long as they exist:
+
+   ```sh
+   docker ps -aq --filter label=com.docker.compose.project=<project> | xargs docker inspect \
+     -f '{{.Name}}{{range .Mounts}}{{if eq .Type "volume"}} {{.Name}}:{{.Destination}}{{end}}{{end}}'
+   ```
+
+   A volume with a name of 64 hexadecimal digits has no name in the Compose files, or
+   only the image declares it. Once the containers are gone, nothing shows which data it
+   held. Take the stack down with the command from [Secrets](#secrets), with that name for
+   `-p` and `down` instead of `up -d`. Check with `docker ps` that none of its
+   containers is left.
+4. Copy `data/` and `secrets.env` to `$STACK_ROOT/<stack>/` on the new host, as root and
+   with numeric owners, for example with `rsync -aHAX --numeric-ids`. Leave
+   `container.conf/` out, it comes from Git. If both hosts use the same storage for a
+   directory, such as NFS, leave it as it is and do not copy or move it. If the new host
+   still has old data of the stack, move it aside first and copy into empty directories,
+   so that no deleted files come back. Compare each copy before the stack starts: the
+   same `rsync` command with `-nci --delete` added must print nothing. Look through
+   `volumes:` in the Compose files for other data of the stack, in named volumes or bind
+   mounts outside `data/`, and copy that as well. For named volumes follow [Named
+   volumes](#named-volumes) before you go on. gitmops needs `secrets.env` in
+   `$STACK_ROOT/<stack>/`. If a service also mounts it, or another file with secrets, from
+   another path, that path needs a copy as well. A volume without a name
+   always starts empty. If you need its data, give the volume a name in the Compose files
+   in step 5 and copy the data from the one you wrote down in step 3. Do not copy what
+   belongs to the host, such as the Docker socket.
+5. In the stacks repository, move `hosts/<old>/<stack>` to `hosts/<new>/<stack>` in one
+   commit or one pull request, not in two separate pushes: otherwise a run in between can
+   start the stack on the new host while the old one still has it, and that is no move
+   for gitmops. Adjust what depends on the host, such as values in `.env`. External
+   networks, for example `proxy`, have to exist on the new host.
+6. Run `gitmops run` on the new host. It does not start a stack that was moved here with
+   volumes or bind mounts, also not from a timer that was left on: the stack is
+   `invalid`, and the message lists which service mounts which volume or path where, also
+   for volumes that only an image declares. This comes from the version in Git with the
+   `.env` and `secrets.env` of this host. If a volume or path does not exist, the message
+   says so.
+
+   Compare each line with what you copied: the data for that place in the container has
+   to be in exactly that volume or path. That it exists is not enough. With a
+   `secrets.env` the message leaves out the volume names and paths; the command in [Named
+   volumes](#named-volumes) shows them, as `source` and `target` under `mounts`. Run it
+   here with `/var/lib/gitmops/repo` for `<clone>`: this is gitmops' own clone
+   (`REPO_DIR`), with exactly the version that the message is about. Your clone can
+   differ from it, for example after a merge. Only if all of them are right, confirm with
+   the command from the message and run `gitmops run` again: this starts the stack. If
+   the stack in Git or one of these mounts changes before that, the confirmation is void
+   and gitmops asks again.
+7. Run `gitmops run` on the old host. The stack is an `orphan` there now: delete its
+   state file as described for removed stacks above. Enable the timers again if they were
+   enabled before. Keep the old `data/` until you are sure that you do not need it.
+
+Reverting the commit is not enough to go back. Never let the stack run on both hosts,
+their data would drift apart:
+
+1. Suspend gitmops on both hosts, as in step 2 above, until step 5.
+2. Take the stack down on the new host and check with `docker ps` that none of its
+   containers is left. Check the same on the old host.
+3. Find out which copy of the data has the latest valid changes. If the stack has
+   written on the new host, that is usually the one there: copy it back to the old host.
+   Move the old copy aside first and copy into an empty directory or volume, so that no
+   deleted files come back. Again, leave shared storage as it is. For named volumes
+   follow [Named volumes](#named-volumes), with the old host as the destination. If the
+   stack was adopted there under another project name, gitmops does not use its old
+   volumes. Then copy the data also if the old copy is the latest one. `secrets.env` has
+   to match the data: if it was changed on the new host, for example for a new database
+   password, copy it back too.
+4. Run `gitmops run` on the old host, where the stack is an `orphan` now, and delete its
+   state file there. Only then revert the commit and push that. If the move gave a volume
+   a name, keep the name in the files for the old host: with the old files it would have
+   none again and start empty. Check the names in the files before you push them, as in
+   [Named volumes](#named-volumes). Check both hosts for a marker in `inflight/`, as in
+   step 1 above.
+5. Run `gitmops run` on the old host. It lists the mounts there and starts nothing yet:
+   compare and confirm them as in step 6 above, then run it again. Then run it on the new
+   host, delete the state file of the stack there and enable the timers again if they
+   were enabled before.
+
+#### Named volumes
+
+Compose names a volume `<project>_<volume>`, unless the Compose files give it a `name:`.
+For gitmops the project is always the stack name without dots. If the data is in a
+volume with another name, the stack starts with an empty one. Do this while the stack is
+down on the source and on the destination:
+
+1. Find the source. `docker volume ls` on the source host lists the volumes, those of an
+   adopted stack can have another project name in front. Look at the data in the
+   directory that this prints:
+
+   ```sh
+   docker volume inspect -f '{{.Mountpoint}}' <source volume>
+   ```
+
+2. Find the name that gitmops will use. It depends on the files that will be deployed on
+   the destination, because a name can contain a variable from `.env` or `secrets.env`.
+   For a move, prepare the commit (or the revert) in a clone of the stacks repository on
+   the destination, but push it only when the volumes are filled. Then run this in
+   `$STACK_ROOT/<stack>/` there. It starts nothing. `env -i` keeps out variables of your
+   shell, as gitmops does. The lines above it take the same files as gitmops: only what is
+   committed, without links that lead out of `container.conf/`, and the `.env` from Git, or
+   else one that you put into this directory by hand:
+
+   ```sh
+   tmp=$(mktemp -d) && git clone -q <clone> "$tmp/repo"
+   rsync -a --safe-links "$tmp/repo/hosts/<destination>/<stack>/container.conf/" "$tmp/conf/"
+   conf=$tmp/conf
+   env=$conf/.env secrets=secrets.env
+   [ -e "$env" ] || env=.env
+   [ -e "$env" ] && [ "$(readlink "$env")" != container.conf/.env ] || env=/dev/null
+   [ -e "$secrets" ] || secrets=/dev/null
+   env -i PATH="$PATH" HOME="$HOME" \
+     docker compose --project-directory . -p <stack without dots> \
+     --env-file "$env" --env-file "$secrets" \
+     -f "$conf/docker-compose.yml" -f "$conf/production.yml" \
+     config --format json 2>/dev/null |
+     jq '{names: (.volumes // {} | map_values(.name)),
+       mounts: (.services // {} | map_values(.volumes // [] |
+         map({type, source, target, subpath: .volume.subpath})))} |
+       (.. | strings) |= gsub("[$][$]"; "$")'
+   rm -rf -- "${tmp:?}"
+   ```
+
+   If gitmops uses Docker variables such as `DOCKER_HOST`, add them after `HOME`. `names`
+   lists the name to use for each volume. The rest of the configuration is left out, and
+   so are error messages, because both can contain secrets. If nothing is printed, look
+   for the mistake in the files. If you change one of the files afterwards, check the
+   names again. If source
+   and destination are the same host and this is the source volume itself, there is
+   nothing to do for it: skip the next steps.
+3. On the destination, `docker volume inspect <name>` has to fail. If the volume exists,
+   make sure that it does not belong to another stack, also one that is down: then keep
+   it and give yours another name in the Compose files. Otherwise copy its data to
+   another place first, as a recovery copy, and then remove the volume.
+   Create an empty one with `docker volume create <name>`. If the Compose files set a
+   `driver` or `driver_opts` for it, pass the same ones with `--driver` and `--opt`.
+4. Copy the contents of the source directory to the directory of the new volume, as root
+   and with `rsync -aHAX --numeric-ids`. Then run the same command again with
+   `-nci --delete` added: if it prints nothing, both are the same. Only then let gitmops
+   start the stack.
+
+A volume with a `driver` or `driver_opts` can keep its data elsewhere, for example on
+NFS. Its directory can then look empty while no container uses it, so look at the data and
+compare it from a container that mounts the volume. If source and destination are the same
+storage, there is nothing to copy: do not empty it.
+
+Keep the source volume until you are sure that you do not need it. Compose can warn that
+the volume was not created by Docker Compose, it uses it anyway.
 
 ## Stacks
 
@@ -208,7 +434,9 @@ hand to see them.
 A changed `secrets.env` does not trigger a deployment, because nothing changes in
 Git. Restart the stack yourself then, in the stack directory. The command names the
 same files as gitmops does. `-p` takes the project name the stack runs under, as shown
-by `docker compose ls`:
+by `docker compose ls`. For an adopted stack, first check the relative bind mounts as in
+[First run](#first-run): if it was started in another directory, this command would
+start it with other, maybe empty, directories.
 
 ```sh
 docker compose --project-directory . -p <project> \
@@ -220,7 +448,9 @@ After a deployment by gitmops that is the stack name without dots, but an adopte
 can run under another name. With a wrong name, Compose starts a second project from the
 same files, next to the running one and with the same data.
 Compose stops if one of the files does not exist: leave out the `--env-file` of a
-file that the stack does not have. Use a fresh shell, because a variable that is
+file that the stack does not have. If the repository has no `.env` for it, but you put one
+into the stack directory by hand, gitmops uses that: name `.env` instead of
+`container.conf/.env`. Use a fresh shell, because a variable that is
 exported there wins over both files.
 Do not edit `secrets.env` while gitmops deploys the stack: every Compose call reads
 the file again, but the check for unset variables runs only once, at the start.

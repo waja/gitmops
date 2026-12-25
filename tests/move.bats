@@ -494,3 +494,135 @@ PY
   commit_push v2
   runs
 }
+
+# ---- cleaning up an orphan -------------------------------------------------
+
+# cleanup: the command from the README, for the stack app
+cleanup() {
+  local block
+  block=$(sed -n '/^  cd \/var\/lib\/gitmops$/,/^  ```$/p' "$BATS_TEST_DIRNAME/../README.md" | grep -v '```')
+  [[ $block == *flock*orphan* ]]
+  block=${block//<stack>/app}
+  block=${block/<stack without dots>/app}
+  block=${block/\/srv\/docker/$STACK_ROOT}
+  bash -c "${block/\/var\/lib\/gitmops/$STATE_DIR}"
+}
+
+@test "the README command deletes the state file of an orphan" {
+  add_stack app
+  add_stack other
+  commit_push init
+  gm run
+  rm -r "$WORK/hosts/host01/app"
+  commit_push "remove app"
+  gm run
+  cleanup
+  [ ! -e "$STATE_DIR/state/app.json" ]
+}
+
+@test "the README command keeps the state of an orphan that still has containers" {
+  add_stack app
+  add_stack other
+  commit_push init
+  gm run
+  rm -r "$WORK/hosts/host01/app"
+  commit_push "remove app"
+  gm run
+  # it came back and was removed again after the operator had taken it down
+  echo "app $STACK_ROOT/app" >"$DOCKER_MOCK_DIR/-.ps.out"
+  run cleanup
+  [ "$status" -ne 0 ]
+  [ -e "$STATE_DIR/state/app.json" ]
+  # nothing is known about the containers
+  rm "$DOCKER_MOCK_DIR/-.ps.out"
+  docker_script - ps 1
+  run cleanup
+  [ "$status" -ne 0 ]
+  [ -e "$STATE_DIR/state/app.json" ]
+}
+
+@test "the README command keeps the state of an adopted orphan that runs under another project name" {
+  add_stack app
+  add_stack other
+  commit_push init
+  mkdir -p "$STACK_ROOT/app" "$STACK_ROOT/other" "$T/elsewhere"
+  gm adopt
+  rm -r "$WORK/hosts/host01/app"
+  commit_push "remove app"
+  gm run
+  [ "$(field app status)" = orphan ]
+  # STACK_ROOT can be a link, and Compose records the path that was used
+  ln -s "$STACK_ROOT" "$T/link"
+  for dir in "$STACK_ROOT/app" "$STACK_ROOT/app/container.conf" "$T/link/app"; do
+    printf '%s\n' "other $STACK_ROOT/other" "oldname $dir" "nodir " >"$DOCKER_MOCK_DIR/-.ps.out"
+    run cleanup
+    [ "$status" -ne 0 ]
+    [[ $output == *"still there: oldname $dir"* && $output != *"still there: other"* ]]
+    [ "$(field app status)" = orphan ]
+  done
+  # only others are left, also one whose directory starts with the same name
+  printf '%s\n' "other $STACK_ROOT/other" "app2 $STACK_ROOT/app2" "x $T/elsewhere" "nodir " >"$DOCKER_MOCK_DIR/-.ps.out"
+  cleanup
+  [ ! -e "$STATE_DIR/state/app.json" ]
+}
+
+@test "an old state on the new host is an orphan after a run, whatever its status was" {
+  add_stack app v1
+  add_stack other v1
+  commit_push init
+  gm run
+  move host01 host02
+  for status in ok failed; do
+    jq --arg s "$status" '.status = $s' "$STATE_DIR/state/app.json" >"$T/state.json"
+    cp "$T/state.json" "$STATE_DIR/state/app.json"
+    run cleanup
+    [ "$status" -ne 0 ]
+    gm run
+    [ "$(field app status)" = orphan ]
+  done
+  cleanup
+  mounts
+  volumes "app_db "
+  mkdir -p "$STACK_ROOT/app/data"
+  move host02 host01
+  refused "waiting for a confirmation"
+}
+
+@test "the README command keeps the state of a stack that came back in the meantime" {
+  add_stack app v1
+  add_stack other
+  commit_push init
+  gm run
+  rm -r "$WORK/hosts/host01/app"
+  commit_push "remove app"
+  gm run
+  [ "$(field app status)" = orphan ]
+  add_stack app v2
+  commit_push "app is back"
+  # the run stays busy with the stack until the command has been started
+  # shellcheck disable=SC2016 # for the hook
+  printf '#!/usr/bin/env bash\n[[ "$1 $2" == "app up" ]] || exit 0\ntouch "%s"\nfor _ in $(seq 300); do [ ! -e "%s" ] || exit 0; sleep 0.1; done\nexit 1\n' \
+    "$T/busy" "$T/release" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  gm run 3>&- &
+  run_pid=$!
+  for _ in $(seq 100); do
+    [ ! -e "$T/busy" ] || break
+    sleep 0.1
+  done
+  [ -e "$T/busy" ]
+  [ "$(field app status)" = orphan ]
+  cleanup 3>&- &
+  cleanup_pid=$!
+  sleep 0.5
+  # it waits for the run
+  kill -0 "$cleanup_pid"
+  touch "$T/release"
+  wait "$run_pid"
+  # not with "run", which has no access to the child of this shell
+  cleanup_status=0
+  wait "$cleanup_pid" || cleanup_status=$?
+  [ "$cleanup_status" -eq 1 ]
+  [ "$(field app status)" = ok ]
+  [ "$(field app tree)" = "$(git -C "$WORK" rev-parse HEAD:hosts/host01/app)" ]
+}
