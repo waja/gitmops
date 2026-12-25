@@ -639,9 +639,9 @@ EOF
 @test "a run killed between down and up is made up for, also back on the old tree" {
   deployed app
   change app v2
-  cat >"$DOCKER_MOCK_DIR/hook" <<'HOOK'
+  cat >"$DOCKER_MOCK_DIR/hook" <<HOOK
 #!/usr/bin/env bash
-[[ $2 != up ]] || pkill -9 -f "$T/gitmops.conf"
+[[ \$2 != up ]] || pkill -9 -f "$T/gitmops.conf"
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   run gm run
@@ -658,9 +658,9 @@ HOOK
 
 # killed_between_down_and_up: the next "gm run" dies there
 killed_between_down_and_up() {
-  cat >"$DOCKER_MOCK_DIR/hook" <<'HOOK'
+  cat >"$DOCKER_MOCK_DIR/hook" <<HOOK
 #!/usr/bin/env bash
-[[ $2 != up ]] || pkill -9 -f "$T/gitmops.conf"
+[[ \$2 != up ]] || pkill -9 -f "$T/gitmops.conf"
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   run gm run
