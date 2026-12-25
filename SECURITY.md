@@ -66,6 +66,62 @@ host paths, publish ports and run privileged containers. Therefore:
   does a block-level copy or snapshot of the same file system. File systems
   whose inode numbers change on remount are refused although nothing was replaced.
 
+## Strongly recommended: secure your setup
+
+gitmops runs as root on purpose. A separate user would need access to the Docker
+socket, and that is as good as root: it can start a container that mounts the
+whole host. It would also need to write to the stack directories, which would only
+add a second way to become root. Do the following instead.
+
+### 1. Protect the stacks repository
+
+This matters most, because write access to the branch gitmops follows is root
+access to the hosts.
+
+- Protect the branch: changes only through pull requests, no force pushes, no
+  exceptions for administrators. On GitHub, a private repository needs a paid plan
+  for this. Without it, every account with write access can push directly.
+- Give write access to as few accounts, apps and tokens as possible, and require
+  two-factor authentication for the accounts. A bot that may merge, such as
+  Renovate with automerge, counts as well.
+- Give each host its own deploy key, read-only. A host that is broken into can then
+  not change the repository, and its key can be revoked on its own. It can still
+  read the configuration of all hosts, one more reason to keep secrets out.
+
+### 2. Restrict what the service can write
+
+Run `sudo systemctl edit gitmops.service` and add:
+
+```ini
+[Service]
+ProtectSystem=strict
+ReadWritePaths=/var/lib/gitmops /srv/docker
+ProtectHome=read-only
+PrivateTmp=yes
+CapabilityBoundingSet=~CAP_SYS_ADMIN
+```
+
+The service can then write only to these two directories and a private `/tmp` and
+`/var/tmp`, apart from `/dev`, `/proc` and `/sys`, which `ProtectSystem=strict` leaves
+out. The last line keeps it from remounting the other paths writable.
+
+- Use your own paths if you changed `STATE_DIR`, `REPO_DIR` or `STACK_ROOT`. All of
+  them must exist, otherwise the service fails with `status=226/NAMESPACE`.
+- Connect to the Git server once as root by hand, because the service can no longer
+  add its host key to `/root/.ssh/known_hosts`.
+- Stacks that build images (`build:`) also need `/root/.docker`. Create it and add it
+  to `ReadWritePaths`.
+- This limits the damage of a bug in gitmops. It does **not** protect against a
+  malicious Compose file: the Docker daemon runs outside these limits. It also does
+  not apply when you run `gitmops` by hand.
+
+### Rootless Docker
+
+Only [rootless Docker](https://docs.docker.com/engine/security/rootless/) really
+separates the containers from root. It is a larger change, for example for ports
+below 1024 and the file ownership of existing volumes, and gitmops has not been
+tested with it.
+
 ## What counts as a vulnerability
 
 Examples: command injection or path traversal beyond what the Compose files
