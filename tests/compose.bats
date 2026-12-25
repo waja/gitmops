@@ -29,7 +29,8 @@ app_stack() {
   cat >"$T/bin/docker" <<FAKE
 #!/usr/bin/env bash
 # no containers on this host
-[[ \$1 != ps ]] || exit 0
+[[ \$1 != ps && \$1 != volume ]] || exit 0
+[[ \$1 != context ]] || { echo unix:///var/run/docker.sock; exit 0; }
 for a; do
   if [[ \$a == pull || \$a == down || \$a == up ]]; then
     echo "\$a" >>"$DOCKER_LOG"
@@ -146,4 +147,23 @@ password() {
   [[ $output == *"does not warn about unset variables in the known way, deploying nothing"* ]]
   [ ! -s "$DOCKER_LOG" ]
   [ ! -e "$D/container.conf" ]
+}
+
+@test "real compose: a moved stack waits, with the volumes and paths compose resolves" {
+  app_stack "VOL=x"
+  mkdir -p "$WORK/hosts/host02"
+  git -C "$WORK" mv hosts/host01/app hosts/host02/app
+  add_stack other 'services: {a: {image: "o:1"}}'
+  # shellcheck disable=SC2016 # for compose
+  echo 'services: {a: {image: "app:1", volumes: ["vol:/data", "./data/${VOL}:/d", "./container.conf/x:/x"]}}
+volumes: {vol: {name: "v_${VOL:-default}"}}' >"$WORK/hosts/host02/app/container.conf/docker-compose.yml"
+  commit_push "app on host02"
+  gm run
+  : >"$DOCKER_LOG"
+  git -C "$WORK" mv hosts/host02/app hosts/host01/app
+  commit_push "move it"
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"moved here from host host02, but this data is missing: bind mount of service a ($D/data/x on /d), volume vol of service a (v_x on /data);"* ]]
+  [ "$(cat "$DOCKER_LOG")" = pull ]
 }

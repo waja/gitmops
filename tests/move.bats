@@ -1,0 +1,496 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# What keeps a stack from starting with the wrong data: a Docker daemon on another
+# host, a volume of another stack, and a move from another host in Git.
+
+load test_helper
+
+field() { jq -r --arg k "$2" '.[$k] // "none"' "$STATE_DIR/state/$1.json"; }
+
+# restarted: gitmops has stopped or started app
+restarted() { grep -qE '^app .* (down|up) ' "$DOCKER_LOG"; }
+
+# refused TEXT: "run" fails with TEXT, the stack app is invalid and was not touched
+refused() {
+  : >"$DOCKER_LOG"
+  run gm run
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ $output == *"$1"* ]]
+  [ "$(field app status)" = invalid ]
+  ! restarted
+}
+
+# runs: "run" deploys the stack app
+runs() {
+  : >"$DOCKER_LOG"
+  gm run
+  [ "$(field app status)" = ok ]
+  restarted
+}
+
+# mounts [VOLUME_NAME [PATH]]: what compose resolves for app, a volume and a bind mount
+mounts() {
+  jq -n --arg v "${1:-app_db}" --arg p "${2:-$STACK_ROOT/app/data}" '{
+    services: {web: {volumes: [
+      {type: "volume", source: "db", target: "/db"}, {type: "bind", source: $p, target: "/data"}]}},
+    volumes: {db: {name: $v}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+}
+
+# volumes LINE...: the volumes on this host, "name project"
+volumes() { printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/-.volume.out"; }
+
+# move FROM TO: move app between the hosts in one commit
+move() {
+  mkdir -p "$WORK/hosts/$2"
+  git -C "$WORK" mv "hosts/$1/app" "hosts/$2/app"
+  commit_push "move app from $1 to $2"
+}
+
+# moved: app was moved here from host02, its data is in place
+moved() {
+  add_stack app v1
+  add_stack other v1
+  commit_push init
+  move host01 host02
+  gm run
+  mounts
+  volumes "app_db "
+  mkdir -p "$STACK_ROOT/app/data"
+  move host02 host01
+}
+
+# confirm: run the command from the last message
+confirm() {
+  local cmd
+  cmd=$(sed -n 's/.*confirm with: \(echo [0-9a-f]* > .*\)$/\1/p' <<<"$output")
+  [ -n "$cmd" ]
+  bash -c "$cmd"
+}
+
+# ---- the daemon ------------------------------------------------------------
+
+@test "a Docker daemon on another host is refused before anything is written" {
+  add_stack app
+  commit_push init
+  mkdir -p "$STACK_ROOT/app"
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  for endpoint in ssh://user@example.org tcp://192.0.2.1:2376 tcp://127.0.0.1:2375 ""; do
+    : >"$DOCKER_LOG"
+    echo "$endpoint" >"$DOCKER_MOCK_DIR/-.context.out"
+    run gm run
+    [ "$status" -eq 1 ]
+    [[ $output == *"not reached through a local socket (${endpoint:-unknown endpoint}), deploying nothing"* ]]
+    # only asked for the endpoint
+    [ "$(wc -l <"$DOCKER_LOG")" -eq 1 ]
+    [ ! -e "$STACK_ROOT/app/container.conf" ]
+    [[ $output != *hunter2* ]]
+  done
+  echo unix:///run/user/1000/docker.sock >"$DOCKER_MOCK_DIR/-.context.out"
+  runs
+}
+
+@test "a daemon from the config file counts for all calls, also without export" {
+  add_stack app
+  commit_push init
+  # shellcheck disable=SC2016 # for the hook
+  printf '#!/usr/bin/env bash\necho "$2 ${DOCKER_HOST-unset}" >>"%s"\n' "$T/hosts" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  echo 'DOCKER_HOST=unix:///run/second.sock' >>"$T/gitmops.conf"
+  runs
+  grep -q '^context unix' "$T/hosts"
+  grep -q '^up unix' "$T/hosts"
+  run grep -v ' unix:///run/second.sock$' "$T/hosts"
+  [ "$status" -eq 1 ]
+}
+
+@test "nothing is deployed if docker does not name its endpoint" {
+  add_stack app
+  commit_push init
+  docker_script - context 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"cannot tell which Docker daemon is in use"* ]]
+  ! restarted
+}
+
+@test "the real docker names the endpoint from DOCKER_HOST and DOCKER_CONTEXT" {
+  real=$(PATH=${PATH#"$T/mocks:$BATS_TEST_DIRNAME/mocks:"} command -v docker) || skip "needs docker"
+  export DOCKER_CONFIG="$T/docker-config"
+  mkdir "$DOCKER_CONFIG"
+  "$real" context create other --docker host=ssh://user@example.org >/dev/null
+  ln -sf "$real" "$T/mocks/docker"
+  add_stack app
+  commit_push init
+  DOCKER_HOST=tcp://192.0.2.1:2376 run gm run
+  [[ $output == *"local socket (tcp://192.0.2.1:2376), deploying nothing"* ]]
+  DOCKER_CONTEXT=other run gm run
+  [[ $output == *"local socket (ssh://user@example.org), deploying nothing"* ]]
+  "$real" context use other >/dev/null
+  run gm run
+  [[ $output == *"local socket (ssh://user@example.org), deploying nothing"* ]]
+  [ ! -e "$STACK_ROOT/app/container.conf" ]
+}
+
+# ---- volumes of others -----------------------------------------------------
+
+@test "a new stack does not start with a volume of another compose project" {
+  add_stack app
+  commit_push init
+  mounts shared
+  volumes "shared blog"
+  refused "volume db of service web (shared on /db) already belongs to compose project blog; give it another name, or declare it as external"
+  [ ! -e "$STACK_ROOT/app/container.conf/docker-compose.yml" ]
+  # its own volume, or one made by hand
+  volumes "shared app"
+  runs
+}
+
+@test "a new stack does not start with a volume that a container of another project uses" {
+  add_stack app
+  commit_push init
+  mounts
+  volumes "app_db "
+  printf 'app.\nblog.\n' >"$DOCKER_MOCK_DIR/-.ps-volume.out"
+  refused "volume db of service web (app_db on /db) already belongs to compose project blog"
+  echo . >"$DOCKER_MOCK_DIR/-.ps-volume.out"
+  refused "volume db of service web (app_db on /db) already belongs to a container that is not from compose"
+  echo app. >"$DOCKER_MOCK_DIR/-.ps-volume.out"
+  runs
+}
+
+@test "a new stack may use a volume of another project that it declares as external" {
+  add_stack app
+  commit_push init
+  echo '{"services": {"web": {"volumes": [{"type": "volume", "source": "db", "target": "/db"}]}},
+    "volumes": {"db": {"name": "shared", "external": true}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  volumes "shared blog"
+  runs
+}
+
+@test "a new stack does not start if its volumes cannot be checked" {
+  add_stack app
+  commit_push init
+  mounts
+  docker_script - volume 1
+  refused "cannot list the volumes on this host"
+  docker_script - volume 0
+  docker_script app config-json 1
+  refused "cannot read its volumes from docker compose config"
+}
+
+@test "a stack that already runs here is deployed as before, whatever its volumes are" {
+  add_stack app v1
+  commit_push init
+  gm run
+  mounts shared
+  volumes "shared blog"
+  add_stack app v2
+  commit_push v2
+  runs
+  ! grep -qE 'format json|^- volume' "$DOCKER_LOG"
+}
+
+@test "a new stack that was not moved starts with missing directories and volumes, as before" {
+  add_stack app
+  mkdir -p "$WORK/hosts/host02"
+  cp -r "$WORK/hosts/host01/app" "$WORK/hosts/host02/"
+  commit_push "app on two hosts"
+  mounts
+  runs
+}
+
+# ---- a move ----------------------------------------------------------------
+
+@test "a moved stack starts only after its volumes and paths were confirmed" {
+  moved
+  refused "moved here from host host02, waiting for a confirmation; it will use: bind mount of service web ($STACK_ROOT/app/data on /data), volume db of service web (app_db on /db);"
+  run gm dry-run
+  [[ $output == *"app: would deploy (new), but if it has data, only once that is confirmed: moved here from host host02"* ]]
+  # neither the next run nor another content of the file will do
+  echo yes >"$STATE_DIR/moved/app"
+  refused "waiting for a confirmation"
+  [ "$(stat -c %a "$STATE_DIR/moved")" = 700 ]
+  confirm
+  runs
+  [ ! -e "$STATE_DIR/moved/app" ]
+  # from then on it is a stack like any other
+  add_stack app v2
+  commit_push v2
+  runs
+}
+
+@test "a moved stack does not start while data is missing, even if confirmed" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  rmdir "$STACK_ROOT/app/data"
+  refused "this data is missing: bind mount of service web ($STACK_ROOT/app/data on /data);"
+  mkdir "$STACK_ROOT/app/data"
+  : >"$DOCKER_MOCK_DIR/-.volume.out"
+  refused "this data is missing: volume db of service web (app_db on /db);"
+  volumes "app_db "
+  runs
+}
+
+@test "a moved stack does not start with a volume of another project, even if confirmed" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  volumes "app_db blog"
+  refused "volume db of service web (app_db on /db) already belongs to compose project blog"
+}
+
+@test "a confirmation is void when the version in Git changes" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  add_stack app v2
+  commit_push "change of someone else"
+  refused "waiting for a confirmation"
+  confirm
+  runs
+}
+
+@test "a confirmation is void when compose resolves another volume or path" {
+  moved
+  mkdir "$STACK_ROOT/app/old"
+  refused "waiting for a confirmation"
+  confirm
+  # for example because secrets.env has changed
+  mounts app_db "$STACK_ROOT/app/old"
+  refused "bind mount of service web ($STACK_ROOT/app/old on /data)"
+  mounts app_old
+  volumes "app_db " "app_old "
+  refused "volume db of service web (app_old on /db)"
+}
+
+# paths A B: the paths A and B of app on /db and /log, both exist
+paths() {
+  mkdir -p "$1" "$2"
+  jq -n --arg a "$1" --arg b "$2" '{services: {web: {volumes: [
+    {type: "bind", source: $a, target: "/db"}, {type: "bind", source: $b, target: "/log"}]}}}' \
+    >"$DOCKER_MOCK_DIR/app.config-json.out"
+}
+
+@test "a confirmation is void when two existing paths are swapped" {
+  moved
+  a=$STACK_ROOT/app/data b=$STACK_ROOT/app/log
+  paths "$a" "$b"
+  refused "it will use: bind mount of service web ($a on /db), bind mount of service web ($b on /log);"
+  confirm
+  # everything exists, and it is the same version in Git
+  paths "$b" "$a"
+  refused "it will use: bind mount of service web ($a on /log), bind mount of service web ($b on /db);"
+  paths "$a" "$b"
+  runs
+}
+
+@test "a confirmation is void when another service gets the data" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  sed -i 's/"web"/"job"/' "$DOCKER_MOCK_DIR/app.config-json.out"
+  refused "volume db of service job (app_db on /db)"
+}
+
+@test "with an active timer a moved stack does not start before the confirmation, there and back" {
+  moved
+  rmdir "$STACK_ROOT/app/data"
+  for way in "host01 host02" back; do
+    # the timer runs before, while and after the data is copied
+    refused "this data is missing"
+    mkdir -p "$STACK_ROOT/app/data"
+    refused "waiting for a confirmation"
+    echo half >"$STACK_ROOT/app/data/file"
+    refused "waiting for a confirmation"
+    confirm
+    runs
+    [ "$way" != back ] || break
+    # to host02 and back again, the old data is moved aside
+    # shellcheck disable=SC2086 # two words
+    move $way
+    gm run
+    [ "$(field app status)" = orphan ]
+    rm "$STATE_DIR/state/app.json"
+    mv "$STACK_ROOT/app/data" "$STACK_ROOT/app/data.old"
+    move host02 host01
+  done
+}
+
+@test "a moved stack does not start if a mounted secrets.env is not at its path" {
+  moved
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  jq -n --arg p "$STACK_ROOT/app/conf/secrets.env" '{services: {web: {volumes: [
+    {type: "bind", source: $p, target: "/run/secrets.env"}]}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  refused "this data is missing: bind mount of service web;"
+  mkdir "$STACK_ROOT/app/conf"
+  cp "$STACK_ROOT/app/secrets.env" "$STACK_ROOT/app/conf/"
+  refused "waiting for a confirmation"
+  confirm
+  runs
+}
+
+@test "with a secrets.env the message names neither the volumes nor the paths" {
+  moved
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  mounts db_hunter2 "$STACK_ROOT/app/hunter2"
+  refused "this data is missing: bind mount of service web, volume db of service web;"
+  [[ $output != *hunter2* ]]
+  volumes "db_hunter2 "
+  mkdir "$STACK_ROOT/app/hunter2"
+  refused "it will use: bind mount of service web, volume db of service web;"
+  confirm
+  runs
+  run grep -r hunter2 "$LOGGER_LOG" "$STATE_DIR/state"
+  [ "$status" -eq 1 ]
+}
+
+@test "a moved stack without data starts without a confirmation" {
+  moved
+  python3 - "$STACK_ROOT/app/s" <<'PY'
+import socket, sys
+socket.socket(socket.AF_UNIX).bind(sys.argv[1])
+PY
+  jq -n --arg d "$STACK_ROOT/app" '{services: {web: {volumes: [
+    {type: "bind", source: "\($d)/s", target: "/s"},
+    {type: "bind", source: "\($d)/container.conf/web.conf", target: "/c"}, {type: "tmpfs", target: "/t"}]}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  runs
+}
+
+@test "a move that was merged from a branch with several commits is recognized" {
+  moved
+  git -C "$WORK" reset -q --hard HEAD^
+  git -C "$WORK" push -q --force origin HEAD:main
+  rm -rf "${STATE_DIR:?}"
+  git -C "$WORK" switch -qc branch
+  git -C "$WORK" rm -rq hosts/host02
+  git -C "$WORK" commit -qm "remove app"
+  add_stack app v1
+  git -C "$WORK" add -A
+  git -C "$WORK" commit -qm "add app"
+  git -C "$WORK" switch -q -
+  git -C "$WORK" merge -q --no-ff -m merge branch
+  git -C "$WORK" push -q origin HEAD:main
+  refused "moved here from host host02, waiting for a confirmation"
+}
+
+@test "a move in two commits, the old host first, is recognized" {
+  moved
+  git -C "$WORK" reset -q --hard HEAD^
+  git -C "$WORK" rm -rq hosts/host02
+  git -C "$WORK" commit -qm "remove app"
+  add_stack other v2
+  git -C "$WORK" commit -qam "something else"
+  add_stack app v1
+  git -C "$WORK" add -A
+  git -C "$WORK" commit -qm "add app"
+  git -C "$WORK" push -q --force origin HEAD:main
+  rm -rf "${STATE_DIR:?}"
+  refused "moved here from host host02, waiting for a confirmation"
+  confirm
+  runs
+}
+
+@test "a confirmation does not count for a later move of the same stack" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  # given up, and tried again with the same version and the same volumes
+  move host01 host02
+  gm run
+  move host02 host01
+  [ -e "$STATE_DIR/moved/app" ]
+  refused "waiting for a confirmation"
+}
+
+@test "a volume without a name is listed, also if it is the only one" {
+  moved
+  jq -n '{services: {web: {volumes: [{type: "volume", target: "/db", volume: {}}]}}}' \
+    >"$DOCKER_MOCK_DIR/app.config-json.out"
+  refused "it will use: volume without a name of service web (on /db), which starts empty;"
+  confirm
+  runs
+}
+
+@test "volumes that only the image declares are listed, those with a mount are not" {
+  moved
+  jq -n '{services: {web: {image: "db:1", volumes: [{type: "volume", source: "db", target: "/db/"}], tmpfs: ["/tmp:size=1m"]}},
+    volumes: {db: {name: "app_db"}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  echo '{"/db": {}, "/tmp": {}, "/db/log": {}}' >"$DOCKER_MOCK_DIR/-.image.out"
+  refused "it will use: volume db of service web (app_db on /db/), volume without a name of service web (on /db/log), which starts empty;"
+  grep -q '^- image inspect .* db:1$' "$DOCKER_LOG"
+  # without any mount in the files
+  jq -n '{services: {web: {image: "db:1"}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  echo '{"/db": {}}' >"$DOCKER_MOCK_DIR/-.image.out"
+  refused "it will use: volume without a name of service web (on /db), which starts empty;"
+  confirm
+  # another one in a new image with the same tag
+  echo '{"/db2": {}}' >"$DOCKER_MOCK_DIR/-.image.out"
+  refused "(on /db2)"
+  confirm
+  runs
+}
+
+@test "a moved stack with an image that is not here yet waits as well" {
+  moved
+  jq -n '{services: {web: {build: "."}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  docker_script - image 1
+  refused "it will use: volumes that the image of service web declares (the image is not here yet), which start empty;"
+  grep -q '^- image inspect .* app-web$' "$DOCKER_LOG"
+  confirm
+  runs
+}
+
+@test "a confirmation is void when another directory of the volume is used" {
+  moved
+  sub() {
+    jq --arg s "$1" '.services.web.volumes[0].volume.subpath = $s' "$DOCKER_MOCK_DIR/app.config-json.out" >"$T/sub"
+    cp "$T/sub" "$DOCKER_MOCK_DIR/app.config-json.out"
+  }
+  sub one
+  refused "volume db of service web (app_db, directory one, on /db)"
+  confirm
+  sub two
+  refused "volume db of service web (app_db, directory two, on /db)"
+  confirm
+  runs
+}
+
+@test "the confirmation works with a space in the path of STATE_DIR" {
+  STATE_DIR="$T/state dir"
+  sed -i "s|^STATE_DIR=.*|STATE_DIR='$STATE_DIR'|" "$T/gitmops.conf"
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  [ -e "$STATE_DIR/moved/app" ]
+  runs
+}
+
+@test "on the way back the old host asks as well, even with its old state file" {
+  add_stack app v1
+  add_stack other v1
+  commit_push init
+  gm run
+  mounts
+  volumes "app_db app"
+  move host01 host02
+  gm run
+  [ "$(field app status)" = orphan ]
+  add_stack app v2
+  rm -r "$WORK/hosts/host02/app"
+  commit_push "back, with a change"
+  refused "moved here from host host02, but this data is missing"
+  mkdir -p "$STACK_ROOT/app/data"
+  refused "moved here from host host02, waiting for a confirmation"
+  confirm
+  runs
+}
+
+@test "adopt settles a move, the next change is deployed as usual" {
+  moved
+  gm adopt
+  add_stack app v2
+  commit_push v2
+  runs
+}

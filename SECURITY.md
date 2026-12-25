@@ -45,6 +45,18 @@ host paths, publish ports and run privileged containers. Therefore:
   writable only by trusted users. Compose runs as root and reads the files there,
   so whoever can change them can execute commands as root, just like with the
   branch. gitmops does not check these permissions.
+- gitmops deploys only to a Docker daemon that it reaches through a local socket
+  (`unix://`). It writes the files of a stack and reads `secrets.env` on its own host,
+  but bind mounts are paths on the host of the daemon, so any other endpoint is refused.
+  It cannot tell if a local socket is forwarded to another machine: do not do that.
+- A stack that is new on a host does not start with a volume that Compose has labelled
+  for another project or that a container of another project uses, unless the Compose
+  file declares it as `external`. Volumes without a label that no container uses and bind
+  mounts have no owner that gitmops could check.
+- A stack that was moved here from another host in Git starts only after someone has
+  confirmed which service mounts which volume or path where (`STATE_DIR/moved/<stack>`).
+  gitmops checks that they exist, not that they hold the right data and all of it. If the
+  stack is started on the new host while the old one still has it in Git, that is no move.
 - Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
 - `STATE_DIR` is `0711` and `state/` is `0755` with `0644` JSON files, so a

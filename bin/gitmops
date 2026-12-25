@@ -74,7 +74,11 @@ check_config_safe() {
   fi
 }
 
+# What docker needs to find its plugins and its daemon.
+DOCKER_VARS=(DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_API_VERSION)
+
 load_config() {
+  local v
   REPO_URL=""
   BRANCH="main"
   STATE_DIR="/var/lib/gitmops"
@@ -93,6 +97,11 @@ load_config() {
   elif [[ $CONFIG_EXPLICIT -eq 1 ]]; then
     die "config file not found: $CONFIG_FILE"
   fi
+  # Set there without "export", they would only reach compose, and all checks would
+  # ask another daemon.
+  for v in "${DOCKER_VARS[@]}"; do
+    [[ -z ${!v+x} ]] || export "${v?}"
+  done
   # A trailing slash or "/." would make "[[ -L $STATE_DIR ]]" follow a symlink.
   while [[ $STATE_DIR != / && ($STATE_DIR == */ || $STATE_DIR == */.) ]]; do
     STATE_DIR=${STATE_DIR%/}
@@ -808,7 +817,7 @@ same_project() {
 compose() {
   local v
   local -a vars=()
-  for v in PATH HOME DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_API_VERSION; do
+  for v in PATH HOME "${DOCKER_VARS[@]}"; do
     [[ -z ${!v+x} ]] || vars+=("$v=${!v}")
   done
   env -i "${vars[@]}" docker compose "$@" 9>&-
@@ -875,6 +884,167 @@ foreign_project() {
       return 0
     fi
   done <<<"$out"
+}
+
+# stack_mounts STACK: the volumes and bind mounts as compose resolves them for this
+# deployment, one "kind<TAB>service<TAB>volume name or path<TAB>path in the
+# container<TAB>name of the volume in the file<TAB>directory in the volume" a line,
+# escaped as by jq's @tsv. Asked with the same call as the deployment, so that nothing
+# can differ. In its output, compose writes a dollar sign as two.
+# "secrets" is the caller's, as for dc.
+stack_mounts() {
+  local out
+  out=$(dc "$1" config --format json 2>/dev/null) || return 1
+  jq -r '(.volumes // {}) as $v | [
+    .services // {} | to_entries[] | .key as $s | .value.volumes // [] | .[] |
+    if .type == "bind" then ["bind", $s, .source, .target]
+    elif .type == "volume" and $v[.source // ""] then
+      [if $v[.source].external then "external" else "volume" end, $s, $v[.source].name, .target, .source,
+        .volume.subpath // ""]
+    elif .type == "volume" then ["anonymous", $s, "-", .target]
+    else empty end | map(gsub("[$][$]"; "$"))
+  ] | unique[] | @tsv' <<<"$out"
+}
+
+# image_mounts STACK: the volumes that only the image of a service declares, like
+# stack_mounts. Compose does not know them, docker creates them empty. "unknown" stands
+# for an image that is not here, such as one that "up" will build.
+# "secrets" is the caller's, as for dc.
+image_mounts() {
+  local out line paths
+  out=$(dc "$1" config --format json 2>/dev/null) || return 1
+  out=$(jq -c --arg p "$(project_name "$1")" '.services // {} | to_entries[] | {
+    service: .key,
+    image: (.value.image // "\($p)-\(.key)" | gsub("[$][$]"; "$")),
+    used: ([(.value.volumes // [])[].target, ((.value.tmpfs // [])[] | split(":")[0])] |
+      map(gsub("[$][$]"; "$") | rtrimstr("/")))
+  }' <<<"$out") || return 1
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    if paths=$(docker image inspect --format '{{json .Config.Volumes}}' "$(jq -r .image <<<"$line")" </dev/null 2>/dev/null 9>&-); then
+      jq -r --argjson s "$line" '. // {} | keys[] | rtrimstr("/") | select(IN($s.used[]) | not) |
+        ["anonymous", $s.service, "-", .] | @tsv' <<<"$paths" || return 1
+    else
+      jq -r '["unknown", .service, "-", "-"] | @tsv' <<<"$line"
+    fi
+  done <<<"$out"
+}
+
+# moved_from STACK: the host the stack was moved here from in Git, and the commit that
+# added it here, if that is newer than its last deployment here: another host had the
+# stack at any time before, and now it does not. The order of the commits does not
+# matter, a move can be merged as one or several. The same name on several hosts is no
+# move.
+moved_from() {
+  local file=container.conf/docker-compose.yml added commit out path
+  added=$(g log -1 --first-parent -m --format=%H --no-renames --diff-filter=A HEAD -- "hosts/$HOST_NAME/$1/$file") || return 1
+  [[ -n $added ]] || return 0
+  commit=$(state_get "$1" commit)
+  if [[ -n $commit ]] && g merge-base --is-ancestor "$added" "$commit" 2>/dev/null; then
+    return 0
+  fi
+  out=$(g log --first-parent -m --format= --no-renames --diff-filter=D --name-only HEAD -- ":(glob)hosts/*/$1/$file") || return 1
+  while IFS= read -r path; do
+    [[ -n $path && $path != "hosts/$HOST_NAME/"* ]] || continue
+    g cat-file -e "HEAD:$path" 2>/dev/null && continue
+    path=${path#hosts/}
+    echo "${path%%/*} $added"
+    return 0
+  done <<<"$out"
+}
+
+# data_problem STACK TREE: why a stack that is new on this host must not start with
+# the data it would find here, nothing if it may. Compose itself would use a volume
+# of another stack with only a warning, and create what is missing as empty. A stack
+# that was moved here only starts once someone has confirmed for exactly this move
+# and tree which service mounts which volume or path where: gitmops cannot know if the data
+# there is the right one and complete.
+# "secrets" is the caller's, as for dc; with it, names and paths are not shown.
+data_problem() {
+  local stack=$1 name dir mounts from added out kind service value target key subpath shown project list="" absent="" token
+  local -A owner=()
+  name=$(project_name "$stack")
+  dir=$(stack_dir "$stack")
+  from=$(moved_from "$stack") || {
+    echo "cannot tell from Git whether the stack was moved here"
+    return 0
+  }
+  read -r from added <<<"$from"
+  [[ -z $(state_get "$stack" tree) || -n $from ]] || return 0
+  mounts=$(stack_mounts "$stack") || {
+    echo "cannot read its volumes from docker compose config"
+    return 0
+  }
+  if [[ -n $from ]]; then
+    out=$(image_mounts "$stack") || {
+      echo "cannot read the volumes that its images declare"
+      return 0
+    }
+    mounts+=${out:+$'\n'$out}
+  fi
+  if [[ $'\n'$mounts == *$'\n'[ve]* ]]; then
+    out=$(docker volume ls --format '{{.Name}} {{.Label "com.docker.compose.project"}}' </dev/null 2>/dev/null 9>&-) || {
+      echo "cannot list the volumes on this host"
+      return 0
+    }
+    while read -r value project; do
+      [[ -z $value ]] || owner[$value]=$project
+    done <<<"$out"
+  fi
+  while IFS=$'\t' read -r kind service value target key subpath; do
+    [[ -n $kind ]] || continue
+    shown=" ($value${subpath:+, directory $subpath,} on $target)"
+    if [[ $kind == anonymous ]]; then
+      # Always a new one, so there is nothing to look for.
+      shown=" (on $target)"
+      [[ -z $secrets ]] || shown=""
+      list+="${list:+, }volume without a name of service $service$shown, which starts empty"
+      continue
+    fi
+    if [[ $kind == unknown ]]; then
+      list+="${list:+, }volumes that the image of service $service declares (the image is not here yet), which start empty"
+      continue
+    fi
+    [[ -z $secrets ]] || shown=""
+    printf -v value %b "$value"
+    if [[ $kind == bind ]]; then
+      # Files from Git and sockets hold no data.
+      [[ $value != "$dir/container.conf/"* && ! -S $value ]] || continue
+      shown="bind mount of service $service$shown"
+    else
+      shown="volume $key of service $service$shown"
+    fi
+    if [[ $kind == volume && -n ${owner[$value]+x} ]]; then
+      out=${owner[$value]}
+      [[ -n $out ]] || out=$name
+      out+=$'\n'$(docker ps -a --filter "volume=$value" --format '{{.Label "com.docker.compose.project"}}.' </dev/null 2>/dev/null 9>&-) || {
+        echo "cannot list the containers on this host"
+        return 0
+      }
+      while IFS= read -r project; do
+        project=${project%.}
+        if [[ $project != "$name" ]]; then
+          echo "$shown already belongs to ${project:+compose project }${project:-a container that is not from compose}; give it another name, or declare it as external if both may use it"
+          return 0
+        fi
+      done <<<"${out%$'\n'}"
+    fi
+    if [[ $kind == bind && ! -e $value ]] || [[ $kind != bind && -z ${owner[$value]+x} ]]; then
+      absent+="${absent:+, }$shown"
+    fi
+    list+="${list:+, }$shown"
+  done <<<"$mounts"
+  [[ -n $from && -n $list ]] || return 0
+  if [[ -n $absent ]]; then
+    echo "moved here from host $from, but this data is missing: $absent; copy it first, or create it empty if there is none"
+    return 0
+  fi
+  token=$(printf '%s\n' "$added" "$2" "$mounts" | sha256sum)
+  token=${token:0:12}
+  [[ $(cat "$STATE_DIR/moved/$stack" 2>/dev/null) != "$token" ]] || return 0
+  [[ -d $STATE_DIR/moved ]] || mkdir -m 0700 "$STATE_DIR/moved"
+  printf 'moved here from host %s, waiting for a confirmation; it will use: %s; if these hold the right data and it is complete, confirm with: echo %s > %q\n' \
+    "$from" "$list" "$token" "$STATE_DIR/moved/$stack"
 }
 
 # Every stack needs a production.yml, so that a lost one is noticed and not
@@ -1012,6 +1182,7 @@ deploy_stack() {
   if ! out=$(foreign_project "$stack"); then
     out="cannot list the containers on this host"
   fi
+  [[ -n $out ]] || out=$(data_problem "$stack" "$tree")
   if [[ -n $out ]]; then
     fail_stack "$stack" invalid "$commit" "nothing restarted: $out"
     revert_stack_files "$stack" || true
@@ -1030,6 +1201,7 @@ deploy_stack() {
   fi
   # State first, see confirm_stack_files.
   state_write "$stack" ok "$tree" "$commit"
+  rm -f -- "$STATE_DIR/moved/$stack"
   confirm_stack_files "$stack" || log "warning: stack=$stack deployed, but its files could not be confirmed"
   log "stack=$stack status=ok commit=${commit:0:7} tree=${tree:0:7}"
 }
@@ -1105,6 +1277,18 @@ clean_leftovers() {
   done
 }
 
+# gitmops writes the files of a stack to this host, but bind mounts are paths on the
+# host of the Docker daemon, which creates missing ones empty. So with a daemon on
+# another host a stack would start without its data. Docker names the endpoint it
+# uses, from DOCKER_HOST, DOCKER_CONTEXT or the current context.
+check_local_daemon() {
+  local host
+  host=$(docker context inspect --format '{{.Endpoints.docker.Host}}' </dev/null 2>/dev/null 9>&-) ||
+    die "cannot tell which Docker daemon is in use (docker context inspect failed), deploying nothing"
+  [[ $host == unix://* ]] ||
+    die "the Docker daemon is not reached through a local socket (${host:-unknown endpoint}), deploying nothing: gitmops only supports the daemon on its own host; check DOCKER_HOST, DOCKER_CONTEXT and 'docker context ls'"
+}
+
 # Checked only when something is to be deployed. Without this a missing docker
 # would look like an invalid stack.
 check_deploy_tools() {
@@ -1112,6 +1296,7 @@ check_deploy_tools() {
   for t in docker rsync; do
     command -v "$t" >/dev/null 2>&1 || die "missing required tool for deploying: $t"
   done
+  check_local_daemon
   compose version </dev/null >/dev/null 2>&1 || die "docker compose (v2 plugin) does not work"
   check_unset_warning
 }
@@ -1197,7 +1382,7 @@ cmd_run() {
 }
 
 cmd_dry_run() {
-  local s act lines other
+  local s act lines other from
   need_repo
   lines=$(plan)
   while IFS=$'\t' read -r s act; do
@@ -1210,7 +1395,8 @@ cmd_dry_run() {
         elif [[ -n $other ]]; then
           echo "$s: would not deploy ($act), stack $other has the same compose project name, rename one of them"
         else
-          echo "$s: would deploy ($act)"
+          from=$(moved_from "$s")
+          echo "$s: would deploy ($act)${from:+, but if it has data, only once that is confirmed: moved here from host ${from%% *}}"
         fi
         ;;
       failed) echo "$s: failed before, would not retry until it changes in the repo" ;;
