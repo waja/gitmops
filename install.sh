@@ -39,6 +39,7 @@ for f in "$src"/systemd/*; do
 done
 install -m 0644 "$src/etc/gitmops.conf.example" "$dest/etc/gitmops/"
 install -m 0600 "$src/etc/secrets.example" "$dest/etc/gitmops/"
+echo "Run 'systemctl daemon-reload' now, or systemd may keep using an older gitmops.service."
 
 echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"
 echo "enable gitmops.timer. To try 'gitmops adopt', 'dry-run' and 'status', copy"

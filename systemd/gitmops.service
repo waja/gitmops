@@ -9,3 +9,16 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/bin/gitmops run
 SyslogIdentifier=gitmops
+
+# The service may only write to the paths below, see SECURITY.md. Add your own
+# with "systemctl edit gitmops.service" if you changed STATE_DIR, REPO_DIR or
+# STACK_ROOT, or if a stack uses "build:". A path with "-" is skipped if it does
+# not exist.
+StateDirectory=gitmops
+StateDirectoryMode=0711
+ReadWritePaths=-/srv/docker
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+# Without this, root could simply mount the read-only paths writable again.
+CapabilityBoundingSet=~CAP_SYS_ADMIN

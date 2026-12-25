@@ -86,29 +86,53 @@ access to the hosts.
   not change the repository, and its key can be revoked on its own. It can still
   read the configuration of all hosts, one more reason to keep secrets out.
 
-### 2. Restrict what the service can write
+### 2. Keep the restrictions of the service
 
-Run `sudo systemctl edit gitmops.service` and add:
+`gitmops.service` can only write to `/var/lib/gitmops`, `/srv/docker` and a private
+`/tmp` and `/var/tmp`. Everything else is read-only for it, apart from `/dev`, `/proc`
+and `/sys`, which `ProtectSystem=strict` leaves out.
+Extend the list if you need to, but do not switch it off.
 
-```ini
-[Service]
-ProtectSystem=strict
-ReadWritePaths=/var/lib/gitmops /srv/docker
-ProtectHome=read-only
-PrivateTmp=yes
-CapabilityBoundingSet=~CAP_SYS_ADMIN
-```
+- After installing or updating gitmops, run `sudo systemctl daemon-reload`. Until
+  then, systemd may keep using an older unit without these restrictions. Check what
+  is loaded (`systemctl cat` only shows the files on disk):
 
-The service can then write only to these two directories and a private `/tmp` and
-`/var/tmp`, apart from `/dev`, `/proc` and `/sys`, which `ProtectSystem=strict` leaves
-out. The last line keeps it from remounting the other paths writable.
+  ```sh
+  systemctl show gitmops.service -p NeedDaemonReload -p ProtectSystem -p ReadWritePaths
+  ```
 
-- Use your own paths if you changed `STATE_DIR`, `REPO_DIR` or `STACK_ROOT`. All of
-  them must exist, otherwise the service fails with `status=226/NAMESPACE`.
-- Connect to the Git server once as root by hand, because the service can no longer
-  add its host key to `/root/.ssh/known_hosts`.
-- Stacks that build images (`build:`) also need `/root/.docker`. Create it and add it
-  to `ReadWritePaths`.
+  It should say `NeedDaemonReload=no` and `ProtectSystem=strict`, and list your paths.
+- If you changed `STATE_DIR`, `REPO_DIR` or `STACK_ROOT`, create the directories, run
+  `sudo systemctl edit gitmops.service` and add your paths. If one is missing, the
+  service fails with `status=226/NAMESPACE`:
+
+  ```ini
+  [Service]
+  ReadWritePaths=/srv/stacks
+  ```
+
+- Do not put these directories under `/tmp` or `/var/tmp`. The service has its own
+  private version of both, so it either fails with `status=226/NAMESPACE` or appears
+  to work while nothing it writes reaches the host.
+- `/srv/docker` must exist before the service starts, it cannot create it.
+- Only if a stack builds images (`build:`), Docker has to write to `/root/.docker`.
+  Before you commit such a stack, create the directory
+  (`sudo mkdir -p -m 700 /root/.docker`), run `sudo systemctl edit gitmops.service`
+  and add it:
+
+  ```ini
+  [Service]
+  ReadWritePaths=/root/.docker
+  ```
+
+  Without it, the build fails with "read-only file system", and gitmops only tries
+  again once the files of the stack change in the repository.
+
+  Do this deliberately: it lets the service, which runs as root, change the Docker
+  client configuration, registry logins and CLI plugins that root uses. Stacks without
+  `build:` do not need it.
+- Connect to the Git server once as root by hand, because the service cannot add
+  its host key to `/root/.ssh/known_hosts`.
 - This limits the damage of a bug in gitmops. It does **not** protect against a
   malicious Compose file: the Docker daemon runs outside these limits. It also does
   not apply when you run `gitmops` by hand.

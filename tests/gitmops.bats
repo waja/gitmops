@@ -409,3 +409,32 @@ FAKE
   [ "$status" -eq 0 ]
   [ "$(cat "$d/etc/gitmops/gitmops.conf")" = keep ]
 }
+
+@test "gitmops.service can only write to the default paths, not to /root/.docker" {
+  unit="$BATS_TEST_DIRNAME/../systemd/gitmops.service"
+  # Every write permission and restriction of the unit, so that no line is added,
+  # changed or lost unnoticed.
+  run grep -E '^(ReadWritePaths|BindPaths|StateDirectory|Protect|Private|CapabilityBoundingSet)' "$unit"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'StateDirectory=gitmops
+StateDirectoryMode=0711
+ReadWritePaths=-/srv/docker
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+CapabilityBoundingSet=~CAP_SYS_ADMIN' ]
+  run grep -F /root/.docker "$unit"
+  [ "$status" -eq 1 ]
+}
+
+@test "SECURITY.md describes /root/.docker as an optional drop-in for build:" {
+  doc="$BATS_TEST_DIRNAME/../SECURITY.md"
+  # The list item about /root/.docker, up to the next one.
+  item=$(awk '/^- /{p = /\/root\/\.docker/} /^#/{p = 0} p' "$doc")
+  [[ "$item" == *'`build:`'* ]]
+  [[ "$item" == *'systemctl edit gitmops.service'* ]]
+  [[ "$item" == *$'[Service]\n  ReadWritePaths=/root/.docker\n'* ]]
+  [[ "$item" == *'runs as root'* ]]
+  # It is mentioned nowhere else, for example as writable by default.
+  [ "$(grep -cF /root/.docker "$doc")" -eq "$(grep -cF /root/.docker <<<"$item")" ]
+}
