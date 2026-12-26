@@ -305,6 +305,14 @@ copy() {
   grep -qx "WRONG: $new_repo is inside $old_repo" "$T/show"
   grep -qx "WRONG: $new_state is inside $new_stacks" "$T/show"
 
+  # A new path in an old directory that is copied after it.
+  start_move '$old_repo' "'$T/new/clone'" "'$T/new/stacks'"
+  cat "$T/show"
+  grep -qx "WRONG: $new_state is inside $old_repo" "$T/show"
+  start_move "'$T/new/state'" '$old_stacks/repo' "'$T/new/stacks'"
+  cat "$T/show"
+  grep -qx "WRONG: $new_repo is inside $old_stacks" "$T/show"
+
   # Below the new STATE_DIR is fine, and so is a STACK_ROOT that stays.
   start_move "'$T/new/state'" '$new_state/repo' '$new_state/stacks'
   [ "$(grep -c WRONG "$T/show")" -eq 0 ]

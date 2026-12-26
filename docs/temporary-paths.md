@@ -73,7 +73,7 @@ or rename stacks in the stacks repository.
    ```
 
    Check the result. It must say `stays` for exactly the paths you do not want to move. If it
-   says `WRONG`, the copy in step 5 would fail: choose other paths, next to each other or
+   says `WRONG`, the copy in step 5 would fail or mix up files: choose other paths, next to each other or
    with the others inside `STATE_DIR`:
 
    ```sh
@@ -95,6 +95,14 @@ or rename stacks in the stacks repository.
    clash "$old_state" "$new_state"
    clash "$old_repo" "$new_repo" "$new_state" "$new_stacks"
    clash "$old_stacks" "$new_stacks" "$new_state" "$new_repo"
+   # Two moves in the order of step 5: the first must not write into what the second copies.
+   mixed() {
+     if [ "$1" = "$2" ] || [ "$3" = "$4" ]; then return 0; fi
+     case $2/ in "$3"/*) echo "WRONG: $2 is inside $3" ;; esac
+   }
+   mixed "$old_state" "$new_state" "$old_repo" "$new_repo"
+   mixed "$old_state" "$new_state" "$old_stacks" "$new_stacks"
+   mixed "$old_repo" "$new_repo" "$old_stacks" "$new_stacks"
    ```
 
 2. Take the lock of gitmops, so that no run changes the files while you move them. If this
@@ -348,7 +356,10 @@ Then do all steps above. They also move what is still there. In step 9, always r
   - After step 5, restore `data/` and `secrets.env` of every stack from your backup to the
     new `STACK_ROOT`. An orphan is not in the repository any more, so restore its
     `container.conf/`, too.
-- **`STATE_DIR` was gone:** if step 6 still finds a state file, delete it. `gitmops run`
+- **`STATE_DIR` was gone:** gitmops does not know any more which project belongs to which
+  stack. So before you stop anything in step 4, look for projects from other directories
+  that have the name of a stack in the repository (its directory name without dots), and
+  rename one of the two. If step 6 still finds a state file, delete it. `gitmops run`
   deploys all stacks again. It refuses a stack that runs under another project name and
   prints the command to stop it. Only if `STACK_ROOT` does not move, you can use
   `gitmops adopt` instead, which takes over the running stacks without a restart. It
