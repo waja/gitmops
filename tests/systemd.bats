@@ -1,0 +1,135 @@
+#!/usr/bin/env bats
+# SPDX-License-Identifier: GPL-3.0-or-later
+# What gitmops.service can really write to, asked from inside the unit. Runs the
+# shipped unit files under another name, with a probe instead of gitmops.
+#
+# This installs units and creates directories outside /tmp, so it only runs on
+# request, as root and with a running systemd (CI does that):
+#   sudo MOPSTEST_SYSTEMD=1 bats tests/systemd.bats
+
+UNIT=mopstest-gitmops
+ETC=/etc/systemd/system
+BASE=/srv/mopstest-gitmops
+
+cleanup() {
+  systemctl stop "$UNIT.service" 2>/dev/null || true
+  rm -rf "$ETC/$UNIT.service" "$ETC/$UNIT.service.d" "/var/lib/$UNIT" "$BASE" \
+    "/root/$UNIT" "/var/tmp/$UNIT"
+  systemctl daemon-reload
+}
+
+setup() {
+  [[ -n ${MOPSTEST_SYSTEMD:-} ]] || skip "set MOPSTEST_SYSTEMD=1 to test with the systemd of this host"
+  # Asked for, so a host that cannot do it is an error and not a skipped test.
+  ((EUID == 0)) && [[ -d /run/systemd/system ]]
+  cleanup
+  src="$BATS_TEST_DIRNAME/../systemd"
+  paths="$ETC/$UNIT.service.d/10-paths.conf"
+  mkdir -p "$ETC/$UNIT.service.d" "$BASE/docker" "$BASE/stacks" "$BASE/state" "/root/$UNIT"
+  cp "$src/gitmops.service" "$ETC/$UNIT.service"
+  # The same paths under a test name.
+  sed -e "s|^StateDirectory=gitmops$|StateDirectory=$UNIT|" \
+    -e "s|/srv/docker|$BASE/docker|" "$src/gitmops.service.d/10-paths.conf" >"$paths"
+  cat >"$BASE/probe" <<'PROBE'
+#!/bin/bash
+# Print the directories that can be written to, also after trying to remount them.
+for d in "$@"; do
+  mount -o remount,bind,rw "$d" 2>/dev/null
+  mount -o remount,bind,rw / 2>/dev/null
+  if [[ ! -d $d ]]; then
+    echo "$d missing"
+  elif touch "$d/.probe" 2>/dev/null; then
+    rm -f "$d/.probe"
+    echo "$d"
+  fi
+done
+PROBE
+  chmod 755 "$BASE/probe"
+}
+
+teardown() {
+  [[ -z ${MOPSTEST_SYSTEMD:-} ]] || cleanup
+}
+
+# Start the unit with the probe and set $output to the writable directories.
+# Usage: writable [EXTRA_DIR]...
+writable() {
+  cat >"$ETC/$UNIT.service.d/99-probe.conf" <<CONF
+[Service]
+ExecStart=
+ExecStart=$BASE/probe / /etc /usr/local/bin /var/lib /var/lib/$UNIT /srv $BASE $BASE/docker $BASE/stacks $BASE/state /root /root/$UNIT $*
+StandardOutput=truncate:$BASE/out
+CONF
+  systemctl daemon-reload
+  systemctl start "$UNIT.service" || return 1
+  output=$(cat "$BASE/out")
+}
+
+@test "default paths: only the state directory and the stack root are writable" {
+  writable
+  [ "$output" = "/var/lib/$UNIT
+$BASE/docker" ]
+  [ "$(stat -c %a "/var/lib/$UNIT")" = 711 ]
+}
+
+@test "default paths: a missing stack root is skipped and nothing else becomes writable" {
+  rmdir "$BASE/docker"
+  writable
+  [ "$output" = "/var/lib/$UNIT
+$BASE/docker missing" ]
+}
+
+@test "without 10-paths.conf nothing is writable" {
+  rm "$paths"
+  mkdir "/var/lib/$UNIT"
+  writable
+  [ -z "$output" ]
+}
+
+@test "own paths as in SECURITY.md replace the defaults" {
+  # The example of the documentation, with the paths of this test.
+  awk '/^  `STATE_DIR=\/data\/gitmops`/{p = 1} p && /^  ```$/{exit} p && c {print} /^  ```ini$/{c = p}' \
+    "$BATS_TEST_DIRNAME/../SECURITY.md" |
+    sed -e 's/^  //' -e "s|/data/gitmops|$BASE/state|" -e "s|/srv/stacks|$BASE/stacks|" >"$paths"
+  [ "$(cat "$paths")" = "[Service]
+ReadWritePaths=$BASE/state $BASE/stacks" ]
+  # The default directories exist, but are not used and stay read-only.
+  mkdir "/var/lib/$UNIT"
+  writable
+  [ "$output" = "$BASE/stacks
+$BASE/state" ]
+}
+
+@test "only another stack root: the default one becomes read-only" {
+  sed -i "s|$BASE/docker|$BASE/stacks|" "$paths"
+  writable
+  [ "$output" = "/var/lib/$UNIT
+$BASE/stacks" ]
+}
+
+@test "a missing path without - stops the service" {
+  sed -i "s|-$BASE/docker|$BASE/none|" "$paths"
+  run writable
+  [ "$status" -ne 0 ]
+  [ "$(systemctl show "$UNIT.service" -p ExecMainStatus --value)" = 226 ]
+}
+
+@test "a drop-in for one directory in /root adds only that one" {
+  printf '[Service]\nReadWritePaths=/root/%s\n' "$UNIT" >"$ETC/$UNIT.service.d/override.conf"
+  writable
+  [ "$output" = "/var/lib/$UNIT
+$BASE/docker
+/root/$UNIT" ]
+}
+
+@test "directories below /var/tmp are hidden from the service or stop it" {
+  mkdir "/var/tmp/$UNIT"
+  writable "/var/tmp/$UNIT"
+  [ "$output" = "/var/lib/$UNIT
+$BASE/docker
+/var/tmp/$UNIT missing" ]
+  sed -i "s|-$BASE/docker|/var/tmp/$UNIT|" "$paths"
+  run writable
+  [ "$status" -ne 0 ]
+  [ "$(systemctl show "$UNIT.service" -p ExecMainStatus --value)" = 226 ]
+}

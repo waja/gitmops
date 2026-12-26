@@ -88,37 +88,47 @@ access to the hosts.
 
 ### 2. Keep the restrictions of the service
 
-`gitmops.service` can only write to `/var/lib/gitmops`, `/srv/docker` and a private
-`/tmp` and `/var/tmp`. Everything else is read-only for it, apart from `/dev`, `/proc`
-and `/sys`, which `ProtectSystem=strict` leaves out.
-Extend the list if you need to, but do not switch it off.
+By default, `gitmops.service` can only write to `/var/lib/gitmops`, `/srv/docker` and
+a private `/tmp` and `/var/tmp`. Everything else is read-only for it, apart from
+`/dev`, `/proc` and `/sys`, which `ProtectSystem=strict` leaves out. The two paths are
+in `/etc/systemd/system/gitmops.service.d/10-paths.conf`, and without that file the
+service cannot write at all. `install.sh` creates it once and then leaves it alone.
 
-- After installing or updating gitmops, run `sudo systemctl daemon-reload`. Until
-  then, systemd may keep using an older unit without these restrictions. Check what
-  is loaded (`systemctl cat` only shows the files on disk):
-
-  ```sh
-  systemctl show gitmops.service -p NeedDaemonReload -p ProtectSystem -p ReadWritePaths
-  ```
-
-  It should say `NeedDaemonReload=no` and `ProtectSystem=strict`, and list your paths.
-- If you changed `STATE_DIR`, `REPO_DIR` or `STACK_ROOT`, create the directories, run
-  `sudo systemctl edit gitmops.service` and add your paths. If one is missing, the
-  service fails with `status=226/NAMESPACE`:
+- If you changed `STATE_DIR`, `REPO_DIR` or `STACK_ROOT` in `gitmops.conf`, **replace**
+  the paths in `10-paths.conf`. systemd adds up the paths of all drop-ins, so with
+  `systemctl edit` the defaults would stay writable. For example, with
+  `STATE_DIR=/data/gitmops`, `REPO_DIR=/data/gitmops/repo` and `STACK_ROOT=/srv/stacks`,
+  this is the whole file:
 
   ```ini
   [Service]
-  ReadWritePaths=/srv/stacks
+  ReadWritePaths=/data/gitmops /srv/stacks
   ```
 
+  `StateDirectory=` is only for a `STATE_DIR` in `/var/lib`, which systemd then creates.
+  Create all other directories yourself. If one is missing, the service fails with
+  `status=226/NAMESPACE`, or skips it if the path starts with `-`.
+- If you already have a drop-in with `ReadWritePaths=` for these directories, move the
+  paths to `10-paths.conf` and delete them there.
+- After every change or update, run `sudo systemctl daemon-reload`. Until then, systemd
+  may keep using an older unit without these restrictions. Then check what is loaded
+  (`systemctl cat` only shows the files on disk):
+
+  ```sh
+  systemctl show gitmops.service -p NeedDaemonReload -p ProtectSystem -p StateDirectory -p ReadWritePaths
+  ```
+
+  It should say `NeedDaemonReload=no` and `ProtectSystem=strict`, and list your paths
+  and **no others**.
 - Do not put these directories under `/tmp` or `/var/tmp`. The service has its own
   private version of both, so it either fails with `status=226/NAMESPACE` or appears
-  to work while nothing it writes reaches the host.
+  to work while nothing it writes reaches the host. If you have done so, see
+  [Move away from temporary paths](docs/temporary-paths.md).
 - `/srv/docker` must exist before the service starts, it cannot create it.
 - Only if a stack builds images (`build:`), Docker has to write to `/root/.docker`.
   Before you commit such a stack, create the directory
   (`sudo mkdir -p -m 700 /root/.docker`), run `sudo systemctl edit gitmops.service`
-  and add it:
+  and add it. This path is meant to come on top of the others:
 
   ```ini
   [Service]

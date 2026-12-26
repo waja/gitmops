@@ -59,6 +59,10 @@ jobs:
       - name: bats
         run: bats tests/
 
+      # Needs root and a running systemd, so "bats tests/" skips it.
+      - name: systemd permissions
+        run: sudo MOPSTEST_SYSTEMD=1 bats tests/systemd.bats
+
       - name: shfmt
         run: shfmt -d .
 

@@ -9,7 +9,8 @@ usage() {
 Usage: install.sh [--help]
 
 Copies bin/* to /usr/local/bin, systemd/* to /etc/systemd/system and
-etc/* to /etc/gitmops. An existing /etc/gitmops/gitmops.conf is never touched.
+etc/* to /etc/gitmops. An existing /etc/gitmops/gitmops.conf is never touched,
+nor is an existing gitmops.service.d/10-paths.conf (the writable paths).
 Units are not enabled or started. Set DESTDIR to install into a staging directory.
 USAGE
 }
@@ -35,11 +36,18 @@ for f in "$src"/bin/*; do
   install -m 0755 "$f" "$dest/usr/local/bin/"
 done
 for f in "$src"/systemd/*; do
+  [[ -f "$f" ]] || continue
   install -m 0644 "$f" "$dest/etc/systemd/system/"
 done
+# The admin's paths, like gitmops.conf.
+paths="etc/systemd/system/gitmops.service.d/10-paths.conf"
+if [[ ! -e "$dest/$paths" && ! -L "$dest/$paths" ]]; then
+  install -D -m 0644 "$src/systemd/gitmops.service.d/10-paths.conf" "$dest/$paths"
+fi
 install -m 0644 "$src/etc/gitmops.conf.example" "$dest/etc/gitmops/"
 install -m 0600 "$src/etc/secrets.example" "$dest/etc/gitmops/"
 echo "Run 'systemctl daemon-reload' now, or systemd may keep using an older gitmops.service."
+echo "If gitmops.conf has other paths than the defaults, put them into /$paths."
 
 echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"
 echo "enable gitmops.timer. To try 'gitmops adopt', 'dry-run' and 'status', copy"

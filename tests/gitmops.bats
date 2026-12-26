@@ -410,21 +410,42 @@ FAKE
   [ "$(cat "$d/etc/gitmops/gitmops.conf")" = keep ]
 }
 
-@test "gitmops.service can only write to the default paths, not to /root/.docker" {
-  unit="$BATS_TEST_DIRNAME/../systemd/gitmops.service"
-  # Every write permission and restriction of the unit, so that no line is added,
-  # changed or lost unnoticed.
-  run grep -E '^(ReadWritePaths|BindPaths|StateDirectory|Protect|Private|CapabilityBoundingSet)' "$unit"
+@test "install.sh installs the writable paths once and keeps the admin's" {
+  d="$T/dest"
+  paths="$d/etc/systemd/system/gitmops.service.d/10-paths.conf"
+  DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
   [ "$status" -eq 0 ]
-  [ "$output" = 'StateDirectory=gitmops
-StateDirectoryMode=0711
-ReadWritePaths=-/srv/docker
-ProtectSystem=strict
+  cmp "$BATS_TEST_DIRNAME/../systemd/gitmops.service.d/10-paths.conf" "$paths"
+  [ "$(stat -c %a "$paths")" = 644 ]
+  echo keep >"$paths"
+  DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$paths")" = keep ]
+}
+
+# What systemd makes of these files is tested in systemd.bats.
+@test "gitmops.service is read-only, only 10-paths.conf allows the default paths" {
+  units="$BATS_TEST_DIRNAME/../systemd"
+  settings='^(ReadWritePaths|BindPaths|[A-Z][a-z]+Directory|Protect|Private|CapabilityBoundingSet)'
+  # Every write permission and restriction, so that no line is added, changed or
+  # lost unnoticed.
+  run grep -E "$settings" "$units/gitmops.service"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 CapabilityBoundingSet=~CAP_SYS_ADMIN' ]
-  run grep -F /root/.docker "$unit"
-  [ "$status" -eq 1 ]
+  run grep -vE '^(#|$)' "$units/gitmops.service.d/10-paths.conf"
+  [ "$output" = '[Service]
+StateDirectory=gitmops
+StateDirectoryMode=0711
+ReadWritePaths=-/srv/docker' ]
+  # No other drop-in is shipped, and these are the paths of the example config.
+  [ "$(ls "$units/gitmops.service.d")" = 10-paths.conf ]
+  conf="$BATS_TEST_DIRNAME/../etc/gitmops.conf.example"
+  grep -qx 'STATE_DIR="/var/lib/gitmops"' "$conf"
+  grep -qx 'REPO_DIR="/var/lib/gitmops/repo"' "$conf"
+  grep -qx 'STACK_ROOT="/srv/docker"' "$conf"
 }
 
 @test "SECURITY.md describes /root/.docker as an optional drop-in for build:" {
