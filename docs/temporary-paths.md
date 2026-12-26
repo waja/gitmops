@@ -10,7 +10,8 @@ You only need this page if `STATE_DIR`, `REPO_DIR` or `STACK_ROOT` in
 the default paths, or any other permanent ones, there is nothing to move. `install.sh`
 warns about paths that are written out in `gitmops.conf`. It does not run that file, so it
 does not see a path that comes from a variable or leads through a symlink. To check all
-three as gitmops sees them:
+three as gitmops sees them (this and step 1 run the file as root, as gitmops does, so make
+sure first that `gitmops status` does not refuse it):
 
 ```sh
 sudo bash -c '. /etc/gitmops/gitmops.conf
@@ -210,7 +211,8 @@ others. Do not run `gitmops` by hand unless a step says so.
    meantime does not run, and gitmops does not report it. Start it by hand, too, if you
    still need it.
 
-10. If your monitoring calls `check_gitmops -d`, give it the new `STATE_DIR`.
+10. If `STATE_DIR` moved, call `check_gitmops` in your monitoring with `-d` and the new one.
+    Without `-d` it reads `/var/lib/gitmops`.
 
 ## Check the result
 
@@ -250,8 +252,8 @@ check_gitmops -d "$new_state"
   data in the new place. Then correct the path in the stacks repository and deploy the stack.
 - Nothing else needs an old directory. In the same shell as before, this says for each one
   whether you can delete it. It keeps a directory that is still in use or has a new one
-  inside, and one that a file in `container.conf/` or `secrets.env` names, for example as
-  `env_file`. It only prints the names of these files:
+  inside, and one that a file in `container.conf/`, `secrets.env` or a symlink of a stack
+  names, for example as `env_file`. It only prints the names of these files:
 
   ```sh
   for old in "$old_state" "$old_repo" "$old_stacks"; do
@@ -259,15 +261,18 @@ check_gitmops -d "$new_state"
     for new in "$new_state" "$new_repo" "$new_stacks"; do
       case $new/ in "$old"/*) why="$new is in use" ;; esac
     done
-    files=$(grep -rlsF -- "$old" "$new_stacks"/*/container.conf "$new_stacks"/*/secrets.env) || :
+    files=$(
+      grep -rlsF -- "$old" "$new_stacks"/*/container.conf "$new_stacks"/*/secrets.env
+      find "$new_stacks" -type l -lname "$old/*"
+    ) || :
     [ -z "$files" ] || why="named in: $files"
     [ -z "$why" ] && echo "can be deleted: $old" || echo "KEEP $old: $why"
   done
   ```
 
-  Correct a path that is named there, in the stacks repository or in `secrets.env`, and
-  deploy the stack. The service cannot read files below `/tmp` or `/var/tmp`. If the old
-  path was behind a symlink, also search for the name of the symlink.
+  Correct a path that is named there, in the stacks repository, in `secrets.env` or in the
+  symlink, and deploy the stack. The service cannot read files below `/tmp` or `/var/tmp`.
+  If the old path was behind a symlink, also search for the name of the symlink.
 
 If all of this is right and the applications have their data, rename the old directories that
 can be deleted, and set the timer as it was in the first entry of `~/gitmops-move.txt`:
@@ -276,6 +281,8 @@ can be deleted, and set the timer as it was in the first entry of `~/gitmops-mov
 systemctl enable gitmops.timer # only if it was UnitFileState=enabled
 systemctl start gitmops.timer  # only if it was ActiveState=active
 ```
+
+Then delete `~/gitmops-move.txt`, so that a later move does not find old entries.
 
 Delete the old directories once every stack was deployed again: the check only finds the old
 path as it is written, not a relative one, one put together from variables or one in an

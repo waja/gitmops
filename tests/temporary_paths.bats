@@ -284,6 +284,12 @@ copy() {
   run_block 'can be deleted' >"$T/clean"
   cat "$T/clean"
   grep -qx "KEEP $old_stacks: named in: $new_stacks/app/secrets.env" "$T/clean"
+
+  rm "$new_stacks/app/secrets.env"
+  ln -s "$old_stacks/app/secrets.env" "$new_stacks/app/secrets.env"
+  run_block 'can be deleted' >"$T/clean"
+  cat "$T/clean"
+  grep -qx "KEEP $old_stacks: named in: $new_stacks/app/secrets.env" "$T/clean"
 }
 
 @test "temporary paths: two paths never share a new directory" {
