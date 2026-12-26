@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+services:
+  whoami:
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.whoami.rule: Host(`${WHOAMI_HOST}`)
+    networks:
+      - proxy
+
+networks:
+  proxy:
+    external: true

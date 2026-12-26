@@ -4,9 +4,10 @@
 
 load test_helper
 
-# calls [STACK]: the compose subcommands so far, "stack:subcommand" in order
+# calls [STACK]: the compose subcommands so far, "stack:subcommand" in order. Without
+# the "config --format json" for a new stack, see move.bats.
 calls() {
-  sed -nE 's/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)* ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
+  sed -nE '/ config --format json$/d; s/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)* ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
     { grep "^${1:-.*}:" || true; } | paste -sd' '
 }
 
@@ -61,8 +62,9 @@ change() {
   echo 'WAIT_TIMEOUT=7' >>"$T/gitmops.conf"
   COMPOSE_PROJECT_NAME=other gm run
   p="app compose --project-directory $d -p app -f $d/container.conf/docker-compose.yml -f $d/container.conf/production.yml"
-  [ "$(grep -v -e 'compose version$' -e '^stdin ' -e '^- ps ' "$DOCKER_LOG")" = "$p config -q
+  [ "$(grep -v -e 'compose version$' -e '^stdin ' -e '^- ' "$DOCKER_LOG")" = "$p config -q
 $p pull --quiet
+$p config --format json
 $p down --remove-orphans
 $p up -d --wait --wait-timeout 7" ]
 }
@@ -189,7 +191,7 @@ warn_unset() {
   commit_push init
   COMPOSE_ENV_FILES=other.env gm run
   [ "$(calls)" = "app:config app:pull app:down app:up" ]
-  [ "$(grep -c -- "production.yml --env-file $d/.env --env-file $d/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 4 ]
+  [ "$(grep -c -- "production.yml --env-file $d/.env --env-file $d/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 5 ]
   # without .env in the repo only secrets.env is left
   git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
   commit_push "drop .env"
@@ -637,9 +639,9 @@ EOF
 @test "a run killed between down and up is made up for, also back on the old tree" {
   deployed app
   change app v2
-  cat >"$DOCKER_MOCK_DIR/hook" <<'HOOK'
+  cat >"$DOCKER_MOCK_DIR/hook" <<HOOK
 #!/usr/bin/env bash
-[[ $2 != up ]] || pkill -9 -f "$T/gitmops.conf"
+[[ \$2 != up ]] || pkill -9 -f "$T/gitmops.conf"
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   run gm run
@@ -656,9 +658,9 @@ HOOK
 
 # killed_between_down_and_up: the next "gm run" dies there
 killed_between_down_and_up() {
-  cat >"$DOCKER_MOCK_DIR/hook" <<'HOOK'
+  cat >"$DOCKER_MOCK_DIR/hook" <<HOOK
 #!/usr/bin/env bash
-[[ $2 != up ]] || pkill -9 -f "$T/gitmops.conf"
+[[ \$2 != up ]] || pkill -9 -f "$T/gitmops.conf"
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   run gm run
@@ -829,7 +831,7 @@ if flock -n "$STATE_DIR/gitmops.lock" true; then echo free; else echo held; fi >
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   gm run
-  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 11 held" ]
+  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 16 held" ]
   flock -n "$STATE_DIR/gitmops.lock" true
 }
 

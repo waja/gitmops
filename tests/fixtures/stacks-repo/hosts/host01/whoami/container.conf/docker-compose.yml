@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+services:
+  whoami:
+    # Moving tag: Watchtower installs every 1.12.x release.
+    image: traefik/whoami:v1.12
+    restart: unless-stopped
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"

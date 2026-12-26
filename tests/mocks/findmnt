@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fake findmnt for the bats tests: prints $FINDMNT_OUT, by default a single filesystem.
+if [[ -e ${FINDMNT_OUT:-} ]]; then
+  cat "$FINDMNT_OUT"
+else
+  echo '{"filesystems": [{"target": "/", "fstype": "ext4", "source": "/dev/vda1", "uuid": "11-root", "fsroot": "/"}]}'
+fi

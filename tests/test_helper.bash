@@ -38,6 +38,7 @@ setup() {
   export LOGGER_LOG="$T/journal.log"
   export DOCKER_LOG="$T/docker.log"
   export DOCKER_MOCK_DIR="$T/docker-mock"
+  export FINDMNT_OUT="$T/findmnt.json"
   mkdir -p "$DOCKER_MOCK_DIR" "$T/mocks"
   # gitmops calls compose with a clean environment, so the mock needs its paths from here.
   cat >"$T/mocks/docker" <<FAKE

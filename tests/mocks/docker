@@ -12,7 +12,14 @@
 # Each call consumes the first line; the last line stays and repeats. Without a
 # file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
 # "docker ps" (without compose) counts as stack "-", subcommand "ps": -.ps, -.ps.out.
-# Anything else but "docker compose ..." fails with 99 so unexpected calls are loud, and
+# So do "docker volume ls" (-.volume, -.volume.out) and "docker context inspect"
+# (-.context, -.context.out, by default a local socket), and "image inspect" as "image"
+# (-.image, -.image.out, by default an image without volumes), "volume inspect" as
+# "volume-inspect" (by default a volume of the local driver) and "docker inspect" as
+# "inspect". "docker ps" with the IDs of the containers prints -.ps-id.out. "docker ps" for the containers
+# of one volume prints -.ps-volume.out. "compose config --format json" is subcommand
+# "config-json" and prints <stack>.config-json.out.
+# Anything else fails with 99 so unexpected calls are loud, and
 # so does a script file with something other than 0-255 in it.
 # Not safe for parallel calls (the scripts are consumed without a lock); gitmops
 # calls docker one command at a time.
@@ -74,9 +81,11 @@ if [[ ${1:-} == compose ]]; then
     esac
   done
   [[ -n $stack ]] || stack=${PWD##*/}
-elif [[ ${1:-} == ps ]]; then
+  [[ "$*" != "config --format json" ]] || sub=config-json
+elif [[ ${1:-} == ps || "${1:-} ${2:-}" == "volume ls" || "${1:-} ${2:-}" == "context inspect" || "${1:-} ${2:-}" == "image inspect" || "${1:-} ${2:-}" == "volume inspect" || ${1:-} == inspect ]]; then
   stack=-
-  sub="ps"
+  sub=$1
+  [[ "$1 ${2:-}" != "volume inspect" ]] || sub=volume-inspect
 fi
 
 echo "${stack:--} $all_args" >>"$DOCKER_LOG"
@@ -118,8 +127,21 @@ if [[ -f $script ]]; then
   fi
 fi
 
-if [[ $sub == ps && -f $DOCKER_MOCK_DIR/$stack.ps.out ]]; then
-  cat "$DOCKER_MOCK_DIR/$stack.ps.out"
+out=$DOCKER_MOCK_DIR/$stack.$sub.out
+if [[ $sub == ps && "$*" == *"--filter volume="* ]]; then
+  out=$DOCKER_MOCK_DIR/-.ps-volume.out
+fi
+if [[ $sub == ps && "$*" == *"{{.ID}}"* ]]; then
+  out=$DOCKER_MOCK_DIR/-.ps-id.out
+fi
+if [[ $sub =~ ^(ps|volume|volume-inspect|inspect|context|image|config-json)$ && -f $out ]]; then
+  cat "$out"
+elif [[ $sub == context ]]; then
+  echo unix:///var/run/docker.sock
+elif [[ $sub == image ]]; then
+  echo null
+elif [[ $sub == volume-inspect ]]; then
+  jq -n --arg n "${!#}" '{Name: $n, Driver: "local", Mountpoint: "/var/lib/docker/volumes/\($n)/_data", Options: null}'
 fi
 if ((code != 0)); then
   if [[ -f $DOCKER_MOCK_DIR/$stack.$sub.err ]]; then

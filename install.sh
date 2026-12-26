@@ -40,6 +40,6 @@ done
 install -m 0644 "$src/etc/gitmops.conf.example" "$dest/etc/gitmops/"
 install -m 0600 "$src/etc/secrets.example" "$dest/etc/gitmops/"
 
-echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"
-echo "enable gitmops.timer. To try 'gitmops adopt', 'dry-run' and 'status', copy"
-echo "/etc/gitmops/gitmops.conf.example to gitmops.conf and adjust it."
+echo "Installed. gitmops is pre-alpha: there is no automatic rollback yet, so do"
+echo "not enable gitmops.timer. Copy /etc/gitmops/gitmops.conf.example to"
+echo "gitmops.conf and adjust it, then see 'First run' in the README."

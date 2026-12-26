@@ -12,6 +12,8 @@ STATE_DIR/               0711  others may pass through, not list
   backups/               0700  files saved before each sync
     <stack>/             0700
   inflight/              0700  markers of file syncs that are not confirmed
+  moved/                 0700  confirmations for stacks moved here from another host
+  unnamed/               0700  confirmations that volumes without a name are not needed
   tmp.*                  0700  exports of a running or killed file sync
   gitmops.lock           0600  run lock
 ```
@@ -26,6 +28,17 @@ are skipped, never followed).
 All times are UTC in the form `2026-01-31T12:00:00Z`. Readers treat any other
 form as invalid.
 
+`moved/<stack>` is written by hand, with the command from gitmops' message, before a
+stack that was moved here from another host may start. Its content stands for one move
+and one tree in Git with the volumes and paths Compose resolves for each service, and for
+the filesystems that hold them (UUID or network source, and the path in it). If any
+of these changes, gitmops asks again. If a filesystem cannot be identified, no
+confirmation counts. A successful deployment removes the file.
+
+`unnamed/<stack>` is written the same way. It stands for the volumes without a name that
+the containers of a stack have before gitmops takes it over. A successful deployment or
+`adopt` removes it.
+
 ## `state/<stack>.json`
 
 | Field | Meaning |
@@ -38,6 +51,7 @@ form as invalid.
 | `failed_tree` | optional: tree hash that failed |
 | `ack` | optional: `{"tree": ..., "time": ...}`, the acknowledgement of a known failure |
 | `restarting_since` | optional: when the stack was taken down by a deployment that has not succeeded since |
+| `taken_over` | optional: `true` once a first deployment has taken down what ran before, until one succeeds. While this and `tree` are missing, a deployment looks for data in volumes without a name |
 | `pending_since` | optional: since when a new tree waits to be deployed |
 
 ### `failed_tree`
@@ -121,7 +135,7 @@ Other stacks are not deployed then, and `last_ok` stays, so monitoring notices.
 | `status` | `ok` or `fetch_failed` |
 | `head` | HEAD of the local clone |
 | `time` | the last attempt, successful or not |
-| `last_ok` | the last successful `run`, or `adopt` that skipped no stack for an unconfirmed or interrupted deployment |
+| `last_ok` | the last successful `run`, or `adopt` that skipped no stack for an unconfirmed or interrupted deployment or for its volumes without a name |
 
 `last_ok` is set at the end of a run in which every attempted deployment
 succeeded, also if there was nothing to deploy. A run that fails to fetch, aborts
