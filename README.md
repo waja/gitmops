@@ -103,8 +103,7 @@ request) can effectively execute commands as root on the hosts. See
 [SECURITY.md](SECURITY.md) for the trust model and how to report
 vulnerabilities.
 
-**Strongly recommended:** protect the stacks repository and restrict the service
-before you use gitmops, see
+**Strongly recommended:** protect the stacks repository before you use gitmops, see
 [Secure your setup](SECURITY.md#strongly-recommended-secure-your-setup).
 
 ## License
