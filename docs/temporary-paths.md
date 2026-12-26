@@ -30,11 +30,13 @@ Do this before you update to a version with these restrictions, or at least befo
 service runs again. The examples move everything to the default paths. Leave out what
 is not below a temporary path, and do not run `gitmops` by hand unless a step says so.
 
-1. Stop the timer and a run that may be active. Open a root shell (`sudo -i`), stay in it
-   for all steps, and note the real old directories, without symlinks:
+1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
+   for a reboot, stop a run that may be active, and note the real old directories, without
+   symlinks:
 
    ```sh
-   systemctl stop gitmops.timer gitmops.service
+   systemctl disable --now gitmops.timer
+   systemctl stop gitmops.service
    . /etc/gitmops/gitmops.conf
    old_state=$(realpath "${STATE_DIR:=/var/lib/gitmops}")
    old_repo=$(realpath "${REPO_DIR:-$STATE_DIR/repo}")
@@ -70,8 +72,9 @@ is not below a temporary path, and do not run `gitmops` by hand unless a step sa
    ```
 
    gitmops deploys the stacks again in step 9, so repair a stack that is not `ok` before
-   you go on. The project name of a stack is its directory name without dots. If another
-   directory already uses that name, gitmops will refuse the stack: solve that first, too.
+   you go on. An `orphan` is fine, but you have to start it again yourself. The project name
+   of a stack is its directory name without dots. If another directory already uses that
+   name, gitmops will refuse the stack: solve that first, too.
 
    Then stop each stack under the project name from the list, those in
    `STACK_ORDER_FIRST` (such as `traefik`) last, because others may use their networks:
@@ -92,15 +95,20 @@ is not below a temporary path, and do not run `gitmops` by hand unless a step sa
    ```
 
    Copy `$old_repo` to `/var/lib/gitmops/repo` in the same way if it is not inside
-   `$old_state`.
+   `$old_state`. Go on only if every copy ended without an error. If one did not, solve the
+   cause, remove the incomplete copy and repeat it.
 
 6. Only if `STACK_ROOT` moves: delete the state of every stack you stopped, in the **new**
    `STATE_DIR`, so that gitmops deploys it again. Keep `_repo.json`, and keep the file of
    a stack that `gitmops status` showed as `orphan`:
 
    ```sh
-   rm /var/lib/gitmops/state/<stack>.json
+   rm <new STATE_DIR>/state/<stack>.json
    ```
+
+   Up to here you can still give up. gitmops does not notice that you stopped the stacks,
+   so delete these files in `$old_state/state/` too, release the lock (`exec 9>&-`) and run
+   `gitmops run`. It starts the stacks in the old directories.
 
 7. Set the new paths in `/etc/gitmops/gitmops.conf`. `REPO_DIR` is a setting of its own,
    it does not follow `STATE_DIR` if it is set. Then release the lock:
@@ -143,17 +151,18 @@ check_gitmops
 - `gitmops status` shows every stack as `ok`. Orphans stay `orphan`: check yourself that
   their containers run.
 - No container still uses an old directory. A compose file with an absolute path keeps
-  using it, whatever `STACK_ROOT` says. This lists all mounted directories:
+  using it, whatever `STACK_ROOT` says. This lists the mounted directories of all
+  containers, also of stopped ones:
 
   ```sh
-  docker inspect -f '{{.Name}}: {{range .Mounts}}{{.Source}} {{end}}' $(docker ps -q)
+  docker inspect -f '{{.Name}}: {{range .Mounts}}{{.Source}} {{end}}' $(docker ps -aq)
   ```
 
   If an old one is in the list, stop that stack, copy the data again, correct the path in
   the stacks repository and deploy it.
 
-If all of this is right and the applications have their data, start the timer again
-(`systemctl start gitmops.timer`) and delete the old directories.
+If all of this is right and the applications have their data, switch the timer on again
+(`systemctl enable --now gitmops.timer`) and delete the old directories.
 
 If a stack does not start in its new directory, repair it there instead of going back: the
 service cannot use the old paths any more. The old directory still has all files as they
@@ -162,9 +171,9 @@ cause is gone, delete the stack's file in `STATE_DIR/state/` and run `gitmops ru
 
 ## If the old files are already gone
 
-This happens, for example, when `/tmp` was emptied. Stop the timer and the service as in
-step 1, set the new paths as in steps 7 and 8, and start the timer again only when all
-stacks run.
+This happens, for example, when `/tmp` was emptied. Switch the timer and the service off
+as in step 1, set the new paths as in steps 7 and 8, and switch the timer on again only
+when all stacks run.
 
 - **`STACK_ROOT` is gone:** gitmops can only bring back `container.conf/`.
   1. If `STATE_DIR` still exists, look into `STATE_DIR/inflight`. An entry there belongs to
@@ -175,7 +184,9 @@ stacks run.
      `STACK_ROOT`.
   3. Stop the running containers as in step 4.
   4. If `STATE_DIR` still exists, it says that the stacks are deployed, so delete
-     `STATE_DIR/state/<stack>.json` of each. Then `gitmops run` deploys them.
+     `STATE_DIR/state/<stack>.json` of each. Then `gitmops run` deploys them. Keep the file
+     of an orphan: it is not in the repository any more, so restore its `container.conf/`
+     from your backup, too, and start it by hand.
 - **Only `STATE_DIR` is gone:** `gitmops adopt` takes over the running stacks without a
   restart. It assumes that they already run what is in the repository now, and it skips
   stacks that have no directory in `STACK_ROOT`, so read its output. If the stacks may
