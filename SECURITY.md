@@ -113,7 +113,8 @@ read-only as well. `install.sh` creates it once and then leaves it alone.
 - If you already have a drop-in with `ReadWritePaths=` for these directories, move the
   paths to `10-paths.conf` and delete them there.
 - After every change or update, run `sudo systemctl daemon-reload`. Until then, systemd
-  may keep using an older unit without these restrictions. Then check what is loaded
+  may keep using an older unit without these restrictions. A run that is already active
+  keeps the old ones until it ends. Then check what is loaded
   (`systemctl cat` only shows the files on disk):
 
   ```sh

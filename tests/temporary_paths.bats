@@ -56,6 +56,7 @@ write_conf() {
 # The commands of steps 1 and 2, with the new paths $1 (STATE_DIR), $2 (REPO_DIR) and
 # $3 (STACK_ROOT) as shell code.
 start_move() {
+  HOME="$T"
   systemctl() { :; }
   run_block 'old_state=$(realpath' "s|/etc/gitmops/gitmops.conf|$T/gitmops.conf|"
   run_block 'new_state=/var/lib/gitmops'
@@ -218,6 +219,27 @@ copy() {
     grep -qx "ALL COPIED, go on" "$T/copy"
     [ "$(cat "$new_stacks/app/data/file")" = precious ]
   done
+}
+
+@test "temporary paths: symlinks inside STATE_DIR are replaced with the files" {
+  old_host outside
+  mv "$STACK_ROOT" "$T/old/real"
+  ln -s "$REPO_DIR" "$STATE_DIR/repo"
+  ln -s ../real "$STATE_DIR/stacks"
+  write_conf "$STATE_DIR" "$STATE_DIR/repo" "$STATE_DIR/stacks"
+  start_move "'$T/new/state'" '$new_state/repo' '$new_state/stacks'
+  copy
+  cat "$T/copy"
+  grep -qx "ALL COPIED, go on" "$T/copy"
+  [ ! -L "$new_repo" ]
+  [ -d "$new_repo/.git" ]
+  [ ! -L "$new_stacks" ]
+  [ "$(cat "$new_stacks/app/data/file")" = precious ]
+  # The old ones stay.
+  [ -L "$old_state/repo" ]
+  [ -L "$old_state/stacks" ]
+  [ -d "$old_repo/.git" ]
+  [ "$(cat "$old_stacks/app/data/file")" = precious ]
 }
 
 @test "temporary paths: a path behind a symlink that already points to the new one stays" {

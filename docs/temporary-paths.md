@@ -35,11 +35,11 @@ others. Do not run `gitmops` by hand unless a step says so.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
    for a reboot, stop a run that may be active, and store the real old directories, without
-   symlinks. Remember if the first line says `enabled`, only then switch the timer on again
-   at the end:
+   symlinks. The first line notes in a file how the timer was set. If you have to start
+   again, it adds to the file, and the first entry counts:
 
    ```sh
-   systemctl is-enabled gitmops.timer
+   systemctl show gitmops.timer -p ActiveState -p UnitFileState | tee -a ~/gitmops-move.txt
    systemctl disable --now gitmops.timer
    systemctl stop gitmops.service
    . /etc/gitmops/gitmops.conf
@@ -106,12 +106,11 @@ others. Do not run `gitmops` by hand unless a step says so.
    They are down until step 9, or longer if one does not start in the new directory: after
    step 7 you can only repair it there, not go back.
 
-   First look at what runs, and from which directory. The list is also kept in a file, in
-   case you lose this shell:
+   First look at what runs, and from which directory. The list is added to the file, too:
 
    ```sh
    gitmops status
-   docker compose ls -a | tee ~/gitmops-stacks.txt
+   docker compose ls -a | tee -a ~/gitmops-move.txt
    ```
 
    gitmops deploys the stacks again in step 9, so repair a stack that is not `ok` before
@@ -150,6 +149,9 @@ others. Do not run `gitmops` by hand unless a step says so.
    }
    copy_unless_in_state() {
      if [ "${1#"$old_state"/}" = "${2#"$new_state"/}" ]; then return 0; fi
+     # A symlink in STATE_DIR was copied as such: replace it with the files.
+     if [ "$old_state" != "$new_state" ] && [ -L "$2" ] &&
+       [ -L "$old_state/${2#"$new_state"/}" ]; then rm "$2"; fi
      copy_dir "$1" "$2"
    }
    copied=no
@@ -160,7 +162,8 @@ others. Do not run `gitmops` by hand unless a step says so.
 
    After `STOP`, solve the cause and run the same commands again in the same shell. They
    only repeat what is missing. The commands of steps 6 and 7 do nothing before that. If you
-   lose this shell before step 7, delete the new copies and start again at step 1.
+   lose this shell before step 7, delete the new copies and start again at step 1. The first
+   list in `~/gitmops-move.txt` then has the stacks you already stopped, for steps 6 and 9.
 
 6. Only if `STACK_ROOT` moves: delete the state of every stack you stopped, in the **new**
    `STATE_DIR`, so that gitmops deploys it again. Keep `_repo.json`, and keep the file of
@@ -175,8 +178,8 @@ others. Do not run `gitmops` by hand unless a step says so.
    Otherwise, delete these files in `$old_state/state/`, too, because gitmops does not
    notice that you stopped the stacks. Release the lock (`exec 9>&-`) and run `gitmops run`.
    It starts the stacks in the old directories. Start orphans there by hand, check with
-   `docker compose ls` that everything from step 4 runs again, and if the timer was enabled,
-   switch it on again (`systemctl enable --now gitmops.timer`).
+   `docker compose ls` that everything from step 4 runs again, and set the timer as it was
+   (see the end of the next section).
 
 7. Replace the paths in `/etc/gitmops/gitmops.conf` with the lines that this prints:
 
@@ -202,9 +205,10 @@ others. Do not run `gitmops` by hand unless a step says so.
 
 9. Only if `STACK_ROOT` moved: `gitmops run` starts the stacks in their new directories.
    It waits until they are healthy and reports those that are not. gitmops does not
-   deploy orphans, start them by hand. Then compare `docker compose ls` with
-   `~/gitmops-stacks.txt`: a stack that somebody removed from the repository in the meantime
-   does not run, and gitmops does not report it. Start it by hand, too, if you still need it.
+   deploy orphans, start them by hand. Then compare `docker compose ls` with the first list
+   in `~/gitmops-move.txt`: a stack that somebody removed from the repository in the
+   meantime does not run, and gitmops does not report it. Start it by hand, too, if you
+   still need it.
 
 10. If your monitoring calls `check_gitmops -d`, give it the new `STATE_DIR`.
 
@@ -265,12 +269,17 @@ check_gitmops -d "$new_state"
   deploy the stack. The service cannot read files below `/tmp` or `/var/tmp`. If the old
   path was behind a symlink, also search for the name of the symlink.
 
-If all of this is right and the applications have their data, switch the timer on again if it
-was enabled before (`systemctl enable --now gitmops.timer`), and rename the old directories
-that can be deleted.
-Delete them once every stack was deployed again: the check only finds the old path as it is
-written, not a relative one, one put together from variables or one in an included file
-elsewhere.
+If all of this is right and the applications have their data, rename the old directories that
+can be deleted, and set the timer as it was in the first entry of `~/gitmops-move.txt`:
+
+```sh
+systemctl enable gitmops.timer # only if it was UnitFileState=enabled
+systemctl start gitmops.timer  # only if it was ActiveState=active
+```
+
+Delete the old directories once every stack was deployed again: the check only finds the old
+path as it is written, not a relative one, one put together from variables or one in an
+included file elsewhere.
 
 If a stack does not start in its new directory, repair it there instead of going back: the
 service cannot use the old paths any more. The old directory still has all files as they
@@ -280,11 +289,11 @@ cause is gone, delete the stack's file in `STATE_DIR/state/` and run `gitmops ru
 ## If the old files are already gone
 
 This happens, for example, when `/tmp` was emptied. Open a root shell and make sure that
-gitmops does not run. Remember if the first line says `enabled`, in step 1 it does not any
-more. The last command must list nothing, otherwise wait for it or stop it:
+gitmops does not run. The first line notes how the timer was set, for the end. The last
+command must list nothing, otherwise wait for it or stop it:
 
 ```sh
-systemctl is-enabled gitmops.timer
+systemctl show gitmops.timer -p ActiveState -p UnitFileState | tee -a ~/gitmops-move.txt
 systemctl disable --now gitmops.timer
 systemctl stop gitmops.service
 pgrep -af '[/ ]gitmops( |$)'
