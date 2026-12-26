@@ -116,26 +116,24 @@ start of [Move a stack to another host](#move-a-stack-to-another-host).
    files. `adopt` checks neither, and it fetches the repository first: do not merge
    anything in between.
 
+   While the stacks still run, and before you take any of them down below, write down the
+   project name of every one from `docker compose ls`, and its volumes with the command
+   in step 3 of [Move a stack to another host](#move-a-stack-to-another-host). One
+   without a name starts empty after the next `down`, and then nothing shows any more
+   which data it held. Treat such stacks as in
+   [Volumes without a name](#volumes-without-a-name).
+
    Also check the relative bind mounts, `./data` and all others: gitmops resolves them
    from `$STACK_ROOT/<stack>/`, so their data has to be in the intended place below that
    directory. `adopt` does not check this. `docker inspect <container>` shows under
    `Mounts` which directories are in use. If a stack was started in `container.conf/`,
-   `./data` is `container.conf/data`, and a deployment would delete it. Note the project
-   name of such a stack from `docker compose ls`, which no longer lists it once it is
-   down. Take it down with that name, move the data of every relative bind mount and
-   check that it is complete.
+   `./data` is `container.conf/data`, and a deployment would delete it. Take such a stack
+   down with its project name, move the data of every relative bind mount and check that
+   it is complete.
 
-   Look up the project name of the other stacks with `docker compose ls` as well. If it
-   is not the stack name without dots, gitmops refuses to deploy the next change, and
-   named volumes would be empty under the new name. Take such a stack down with its old
-   project name.
-
-   While the stacks still run, write down the volumes of every one of them with the
-   command in step 3 of [Move a stack to another host](#move-a-stack-to-another-host).
-   One without a name starts empty after the next `down`, and `adopt` does not check
-   this: gitmops takes the stack down for its first change. If you need the data, take
-   the stack down now, too, and give the volume a name in the Compose files, in the
-   repository and in `container.conf/`.
+   If the project name of a stack is not the stack name without dots, gitmops refuses to
+   deploy the next change, and named volumes would be empty under the new name. Take such
+   a stack down with its old project name.
 
    For every stack you took down, copy the data of the volumes that got a new name as in
    [Named volumes](#named-volumes), with this host as source and destination. Then start
@@ -143,7 +141,9 @@ start of [Move a stack to another host](#move-a-stack-to-another-host).
    for `-p`, before you adopt it.
 2. `sudo gitmops adopt` takes them over without a restart. It prints `adopted <stack>`
    for each of them, and `skipped <stack>` for those that are not on the host yet. It
-   only looks for the directory `$STACK_ROOT/<stack>`, so do not create one for a new
+   also skips a stack whose containers have data in a volume without a name, and `run`
+   does not deploy such a stack either. To find out what is on the host, `adopt` only
+   looks for the directory `$STACK_ROOT/<stack>`, so do not create one for a new
    stack before this step: it would count as deployed and never be started. If a stack
    that does not run left its directory behind, move that directory out of `STACK_ROOT`
    before this step. Otherwise `adopt` wrongly records the stack as deployed.
@@ -401,6 +401,27 @@ storage, there is nothing to copy: do not empty it.
 Keep the source volume until you are sure that you do not need it. Compose can warn that
 the volume was not created by Docker Compose, it uses it anyway.
 
+#### Volumes without a name
+
+A volume such as `- /var/lib/db`, or one that only the image declares, belongs to its
+container. After `down` the old volume is still there, but the stack starts with a new
+and empty one. So for a stack that someone else has started, `adopt` and the first `run`
+look at the containers and stop if such a volume has files in it. An empty one is only
+mentioned by `adopt`: what is written to it later is not in the new one either.
+
+gitmops cannot know if the files matter:
+
+- **Nobody needs them**, for example a cache: confirm with the command from the message.
+  This counts for exactly these volumes, until the stack is adopted or deployed.
+- **You need them:** find the volume with the command in step 3 of
+  [Move a stack to another host](#move-a-stack-to-another-host). Give it a name in the
+  Compose files, in the repository and in `container.conf/`. Take the stack down, without
+  `-v`, which would delete the volume. Copy the data as in
+  [Named volumes](#named-volumes), with this host as source and destination. Start the
+  stack again with the command from [Secrets](#secrets), check the data, and run
+  `gitmops adopt`. Delete the old volume only after that.
+
+Once gitmops has deployed or adopted a stack, it does not look any more.
 
 ## Stacks
 

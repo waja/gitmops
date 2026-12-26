@@ -228,6 +228,16 @@ state_set_restarting() {
   state_commit "$tmp" "$f"
 }
 
+# What someone else had started for this stack is down now, on a first deployment. The
+# field stays until one has succeeded, see data_problem.
+state_set_taken_over() {
+  local f tmp
+  f=$(state_file "$1")
+  tmp=$(mktemp "$f.XXXXXX")
+  jq '.taken_over = true' "$f" >"$tmp"
+  state_commit "$tmp" "$f"
+}
+
 # Repo-level status (ok, fetch_failed) lives in state/_repo.json.
 repo_status_write() {
   local f tmp head="" last_ok
@@ -1049,6 +1059,61 @@ volume_storage() {
   fi
 }
 
+# unnamed_problem STACK [warn]: why the containers that this stack already has here rule
+# out that gitmops takes it over, nothing if they do not. After "down", "up" gives them new
+# and empty volumes for those without a name, so what they hold must be moved to one with a
+# name, or someone has to say that nobody needs it (a cache, for example): gitmops
+# cannot tell. An empty one has nothing to lose yet, with "warn" it is still mentioned.
+# Fails if docker does. "secrets" is the caller's, as for dc.
+unnamed_problem() {
+  local stack=$1 name dir out id project wd volume service target path shown token list="" found="" file
+  local -a ids=()
+  name=$(project_name "$stack")
+  dir=$(realpath -m -- "$(stack_dir "$stack")") || return 1
+  out=$(docker ps -a --no-trunc --filter label=com.docker.compose.project \
+    --format '{{.ID}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.project.working_dir"}}' \
+    </dev/null 2>/dev/null 9>&-) || return 1
+  while IFS= read -r wd; do
+    [[ -n $wd ]] || continue
+    id=${wd%% *} wd=${wd#* }
+    project=${wd%% *} wd=${wd#* }
+    [[ -z $wd ]] || wd=$(realpath -m -- "$wd") || return 1
+    if [[ $project == "$name" || $wd == "$dir" || $wd == "$dir/container.conf" ]]; then
+      ids+=("$id")
+    fi
+  done <<<"$out"
+  ((${#ids[@]} > 0)) || return 0
+  out=$(docker inspect --format '{"service": {{json (index .Config.Labels "com.docker.compose.service")}},
+    "oneoff": {{json (index .Config.Labels "com.docker.compose.oneoff")}}, "mounts": {{json .Mounts}}}' \
+    "${ids[@]}" </dev/null 2>/dev/null 9>&-) || return 1
+  # Docker names them with 64 hexadecimal digits.
+  out=$(jq -r 'select(.oneoff != "True") | .service as $s | .mounts // [] | .[] |
+    select(.Type == "volume" and ((.Name // "") | test("^[0-9a-f]{64}$"))) |
+    [.Name, $s, .Destination, .Source // "-"] | @tsv' <<<"$out") || return 1
+  while IFS=$'\t' read -r volume service target path; do
+    [[ -n $volume ]] || continue
+    shown="volume ${volume:0:12} of service $service"
+    [[ -n $secrets ]] || shown+=" (on $target)"
+    printf -v path %b "$path"
+    if [[ -d $path ]] && file=$(find "$path" ! -type d -print -quit 2>/dev/null) && [[ -z $file ]]; then
+      if [[ ${2:-} == warn ]]; then
+        log "warning: stack=$stack $shown has no name and is empty; what is written to it later is not in the new one after the next deployment"
+        echo "gitmops: warning: stack $stack: $shown has no name and is empty; what is written to it later is not in the new one after the next deployment" >&2
+      fi
+      continue
+    fi
+    list+="${list:+, }$shown"
+    found+="$volume"$'\n'
+  done < <(sort -u <<<"$out")
+  [[ -n $list ]] || return 0
+  token=$(printf '%s\n%s' "$stack" "$(sort -u <<<"$found")" | sha256sum)
+  token=${token:0:12}
+  [[ $(cat "$STATE_DIR/unnamed/$stack" 2>/dev/null) != "$token" ]] || return 0
+  [[ -d $STATE_DIR/unnamed ]] || mkdir -m 0700 "$STATE_DIR/unnamed"
+  printf 'its containers have volumes without a name, a deployment would start with new and empty ones: %s; to keep the data, give them a name and copy it (see "Volumes without a name" in the README); if nobody needs it, confirm with: echo %s > %q\n' \
+    "$list" "$token" "$STATE_DIR/unnamed/$stack"
+}
+
 # data_problem STACK TREE: why a stack that is new on this host must not start with
 # the data it would find here, nothing if it may. Compose itself would use a volume
 # of another stack with only a warning, and create what is missing as empty. A stack
@@ -1067,6 +1132,18 @@ data_problem() {
     return 0
   }
   read -r from added <<<"$from"
+  # Until a deployment has taken it down, someone else has started what runs here. An
+  # attempt that was cut short or failed before that has changed nothing about it.
+  if [[ -z $(state_get "$stack" tree)$(state_get "$stack" taken_over) ]]; then
+    out=$(unnamed_problem "$stack") || {
+      echo "cannot look at the containers it already has on this host"
+      return 0
+    }
+    if [[ -n $out ]]; then
+      echo "$out"
+      return 0
+    fi
+  fi
   [[ -z $(state_get "$stack" tree) || -n $from ]] || return 0
   mounts=$(stack_mounts "$stack") || {
     echo "cannot read its volumes from docker compose config"
@@ -1314,13 +1391,14 @@ deploy_stack() {
     fail_stack "$stack" failed "$commit" "docker compose down: $(failure_reason "$stack" "$out")" "$tree"
     return 0
   fi
+  [[ -n $(state_get "$stack" tree) ]] || state_set_taken_over "$stack"
   if ! out=$(dc "$stack" up -d --wait --wait-timeout "$WAIT_TIMEOUT" 2>&1); then
     fail_stack "$stack" failed "$commit" "docker compose up: $(failure_reason "$stack" "$out")" "$tree"
     return 0
   fi
   # State first, see confirm_stack_files.
   state_write "$stack" ok "$tree" "$commit"
-  rm -f -- "$STATE_DIR/moved/$stack"
+  rm -f -- "$STATE_DIR/moved/$stack" "$STATE_DIR/unnamed/$stack"
   confirm_stack_files "$stack" || log "warning: stack=$stack deployed, but its files could not be confirmed"
   log "stack=$stack status=ok commit=${commit:0:7} tree=${tree:0:7}"
 }
@@ -1551,7 +1629,7 @@ cmd_status() {
 
 # Record the repo's current state as deployed for stacks that exist locally.
 cmd_adopt() {
-  local s tree commit listing st skipped=0
+  local s tree commit listing st out secrets checked="" skipped=0
   acquire_lock || die "another gitmops run is active"
   sync_repo || exit 1
   commit=$(g rev-parse HEAD)
@@ -1576,6 +1654,23 @@ cmd_adopt() {
       echo "gitmops: skipped $s, it was taken down and not started again; 'gitmops run' deploys it, unless this very tree failed before" >&2
       skipped=$((skipped + 1))
     elif [[ -d $(stack_dir "$s") ]]; then
+      if [[ -z $(state_get "$s" tree)$(state_get "$s" taken_over) ]]; then
+        # Someone else has started what runs here, see data_problem.
+        if [[ -z $checked ]]; then
+          check_local_daemon
+          checked=1
+        fi
+        secrets=""
+        [[ ! -e $(stack_dir "$s")/secrets.env ]] || secrets=1
+        out=$(unnamed_problem "$s" warn) || out="cannot look at its containers on this host"
+        if [[ -n $out ]]; then
+          log "warning: stack=$s not adopted: $out"
+          echo "gitmops: skipped $s: $out" >&2
+          skipped=$((skipped + 1))
+          continue
+        fi
+      fi
+      rm -f -- "$STATE_DIR/unnamed/$s"
       state_write "$s" ok "$tree" "$commit"
       log "stack=$s adopted tree=${tree:0:7} commit=${commit:0:7}"
       echo "adopted $s"
