@@ -27,11 +27,11 @@ What happens if you do not move them:
 ## Move the data
 
 Do this before you update to a version with these restrictions, or at least before the
-service runs again. The examples move everything to the default paths. Leave out what
-is not below a temporary path, and do not run `gitmops` by hand unless a step says so.
+service runs again. You can move one, two or all three paths, to the default ones or to
+others. Do not run `gitmops` by hand unless a step says so.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
-   for a reboot, stop a run that may be active, and note the real old directories, without
+   for a reboot, stop a run that may be active, and store the real old directories, without
    symlinks:
 
    ```sh
@@ -41,6 +41,28 @@ is not below a temporary path, and do not run `gitmops` by hand unless a step sa
    old_state=$(realpath "${STATE_DIR:=/var/lib/gitmops}")
    old_repo=$(realpath "${REPO_DIR:-$STATE_DIR/repo}")
    old_stacks=$(realpath "${STACK_ROOT:-/srv/docker}")
+   finished=
+   ```
+
+   Then store the new ones. These are the defaults, change them if you want others. For a
+   path that does not move, use the old one, for example `new_state=$old_state`:
+
+   ```sh
+   new_state=/var/lib/gitmops
+   new_repo=$new_state/repo
+   new_stacks=/srv/docker
+   ```
+
+   Check the result. It must say `stays` for exactly the paths you do not want to move:
+
+   ```sh
+   new_state=$(realpath -m "$new_state")
+   new_repo=$(realpath -m "$new_repo")
+   new_stacks=$(realpath -m "$new_stacks")
+   show() { [ "$2" = "$3" ] && echo "$1 stays: $2" || echo "$1 moves: $2 -> $3"; }
+   show STATE_DIR "$old_state" "$new_state"
+   show REPO_DIR "$old_repo" "$new_repo"
+   show STACK_ROOT "$old_stacks" "$new_stacks"
    ```
 
 2. Take the lock of gitmops, so that no run changes the files while you move them. If this
@@ -85,41 +107,62 @@ is not below a temporary path, and do not run `gitmops` by hand unless a step sa
 
    Do not use `down -v`, it deletes volumes.
 
-5. Copy the data and keep the old directories for now. The targets must not exist yet, or
-   `cp` puts the copy inside them. Remove empty ones with `rmdir`, and do not mix the data
-   with files that are already there:
+5. Copy the directories that move, and keep the old ones for now. This skips every path
+   that stays, and a clone that already came along inside `STATE_DIR`. A new directory must
+   not exist yet, or must be empty. It only gets its name when its copy is complete:
 
    ```sh
-   cp -a "$old_state" /var/lib/gitmops
-   cp -a "$old_stacks" /srv/docker
+   copy_dir() {
+     if [ "$1" = "$2" ]; then echo "stays: $1"; return 0; fi
+     case $finished in *"|$2|"*) echo "already copied: $2"; return 0 ;; esac
+     if [ ! -d "$1" ]; then echo "$1 does not exist"; return 1; fi
+     case $2/ in "$1"/*) echo "$2 is inside $1"; return 1 ;; esac
+     if [ -e "$2.incomplete" ]; then echo "delete $2.incomplete first"; return 1; fi
+     if [ -e "$2" ] && [ -n "$(ls -A "$2")" ]; then echo "$2 is not empty"; return 1; fi
+     mkdir -p "$(dirname "$2")" && cp -aT "$1" "$2.incomplete" &&
+       mv -T "$2.incomplete" "$2" && finished="$finished|$2|" && echo "copied: $1 -> $2"
+   }
+   copy_repo() {
+     if [ "${old_repo#"$old_state"/}" = "${new_repo#"$new_state"/}" ]; then return 0; fi
+     copy_dir "$old_repo" "$new_repo"
+   }
+   copied=no
+   copy_dir "$old_state" "$new_state" && copy_repo &&
+     copy_dir "$old_stacks" "$new_stacks" && copied=yes
+   [ "$copied" = yes ] && echo "ALL COPIED, go on" || echo "STOP, do not go on"
    ```
 
-   Copy `$old_repo` to `/var/lib/gitmops/repo` in the same way if it is not inside
-   `$old_state`. Go on only if every copy ended without an error. If one did not, solve the
-   cause, remove the incomplete copy and repeat it.
+   After `STOP`, solve the cause and run the same commands again in the same shell. They
+   only repeat what is missing. The commands of steps 6 and 7 do nothing before that.
 
 6. Only if `STACK_ROOT` moves: delete the state of every stack you stopped, in the **new**
    `STATE_DIR`, so that gitmops deploys it again. Keep `_repo.json`, and keep the file of
    a stack that `gitmops status` showed as `orphan`:
 
    ```sh
-   rm <new STATE_DIR>/state/<stack>.json
+   [ "$copied" = yes ] && rm "$new_state/state/<stack>.json"
    ```
 
    Up to here you can still give up. gitmops does not notice that you stopped the stacks,
-   so delete these files in `$old_state/state/` too, release the lock (`exec 9>&-`) and run
+   so delete these files in `$old_state/state/`, too, release the lock (`exec 9>&-`) and run
    `gitmops run`. It starts the stacks in the old directories.
 
-7. Set the new paths in `/etc/gitmops/gitmops.conf`. `REPO_DIR` is a setting of its own,
-   it does not follow `STATE_DIR` if it is set. Then release the lock:
+7. Replace the paths in `/etc/gitmops/gitmops.conf` with the lines that this prints:
+
+   ```sh
+   [ "$copied" = yes ] && printf '%s=%q\n' STATE_DIR "$new_state" REPO_DIR "$new_repo" \
+     STACK_ROOT "$new_stacks"
+   ```
+
+   Then release the lock:
 
    ```sh
    exec 9>&-
    ```
 
 8. Install the new version. Make sure that
-   `/etc/systemd/system/gitmops.service.d/10-paths.conf` contains exactly the new paths
-   (the defaults already do), and that no other drop-in still names an old one:
+   `/etc/systemd/system/gitmops.service.d/10-paths.conf` contains exactly these paths
+   (it already has the defaults), and that no other drop-in still names an old one:
 
    ```sh
    grep -rnE '(ReadWritePaths|StateDirectory)=' /etc/systemd/system/gitmops.service.d/
@@ -162,7 +205,8 @@ check_gitmops
   the stacks repository and deploy it.
 
 If all of this is right and the applications have their data, switch the timer on again
-(`systemctl enable --now gitmops.timer`) and delete the old directories.
+(`systemctl enable --now gitmops.timer`) and delete the old directories that moved. Keep one
+as long as a path that stays is inside it.
 
 If a stack does not start in its new directory, repair it there instead of going back: the
 service cannot use the old paths any more. The old directory still has all files as they
