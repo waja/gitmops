@@ -232,4 +232,10 @@ copy() {
   run_block 'can be deleted' >"$T/clean"
   cat "$T/clean"
   grep -qx "KEEP $old_stacks: named in: $new_stacks/app/container.conf/production.yml" "$T/clean"
+
+  rm "$new_stacks/app/container.conf/production.yml"
+  echo "MORE_ENV=$old_stacks/app/more.env" >>"$new_stacks/app/secrets.env"
+  run_block 'can be deleted' >"$T/clean"
+  cat "$T/clean"
+  grep -qx "KEEP $old_stacks: named in: $new_stacks/app/secrets.env" "$T/clean"
 }

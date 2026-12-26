@@ -73,6 +73,13 @@ others. Do not run `gitmops` by hand unless a step says so.
    flock -n 9 && echo locked || echo busy
    ```
 
+   A command that somebody started before may still know the old paths. This must list
+   nothing, otherwise wait for it or stop it:
+
+   ```sh
+   pgrep -af '[/ ]gitmops( |$)'
+   ```
+
 3. Look for unfinished deployments, also if only `STACK_ROOT` moves. This must list
    nothing (or say that the directory does not exist), because the entries only work with
    the old paths:
@@ -145,7 +152,8 @@ others. Do not run `gitmops` by hand unless a step says so.
 
    Up to here you can still give up. gitmops does not notice that you stopped the stacks,
    so delete these files in `$old_state/state/`, too, release the lock (`exec 9>&-`) and run
-   `gitmops run`. It starts the stacks in the old directories.
+   `gitmops run`. It starts the stacks in the old directories. Start orphans there by hand,
+   and check with `docker compose ls` that everything from step 4 runs again.
 
 7. Replace the paths in `/etc/gitmops/gitmops.conf` with the lines that this prints:
 
@@ -183,7 +191,7 @@ gitmops dry-run
 systemctl start gitmops.service
 journalctl -u gitmops.service -n 20
 gitmops status
-check_gitmops
+check_gitmops -d "$new_state"
 ```
 
 - `systemctl show` lists the new paths and no others.
@@ -205,7 +213,8 @@ check_gitmops
   the stacks repository and deploy it.
 - Nothing else needs an old directory. In the same shell as before, this says for each one
   whether you can delete it. It keeps a directory that is still in use or has a new one
-  inside, and one that a file in `container.conf/` names, for example as `env_file`:
+  inside, and one that a file in `container.conf/` or `secrets.env` names, for example as
+  `env_file`. It only prints the names of these files:
 
   ```sh
   for old in "$old_state" "$old_repo" "$old_stacks"; do
@@ -213,14 +222,15 @@ check_gitmops
     for new in "$new_state" "$new_repo" "$new_stacks"; do
       case $new/ in "$old"/*) why="$new is in use" ;; esac
     done
-    files=$(grep -rlF -- "$old" "$new_stacks"/*/container.conf) && why="named in: $files"
+    files=$(grep -rlsF -- "$old" "$new_stacks"/*/container.conf "$new_stacks"/*/secrets.env) || :
+    [ -z "$files" ] || why="named in: $files"
     [ -z "$why" ] && echo "can be deleted: $old" || echo "KEEP $old: $why"
   done
   ```
 
-  Correct a path that is named there in the stacks repository, too, and deploy the stack.
-  The service cannot read files below `/tmp` or `/var/tmp`. If the old path was behind a
-  symlink, also search for the name of the symlink.
+  Correct a path that is named there, in the stacks repository or in `secrets.env`, and
+  deploy the stack. The service cannot read files below `/tmp` or `/var/tmp`. If the old
+  path was behind a symlink, also search for the name of the symlink.
 
 If all of this is right and the applications have their data, switch the timer on again
 (`systemctl enable --now gitmops.timer`) and delete the old directories that can be deleted.
@@ -233,8 +243,9 @@ cause is gone, delete the stack's file in `STATE_DIR/state/` and run `gitmops ru
 ## If the old files are already gone
 
 This happens, for example, when `/tmp` was emptied. Switch the timer and the service off
-as in step 1. If one of the three directories still exists below a temporary path, copy it
-to its new place (`cp -aT <old> <new>`). Then write the new paths into
+as in step 1. If `STACK_ROOT` still exists below a temporary path, stop its stacks as in
+step 4. Then copy each of the three directories that still exists below a temporary path to
+its new place (`cp -aT <old> <new>`), and write the new paths into
 `/etc/gitmops/gitmops.conf` by hand, because the command of step 7 only prints them after a
 copy in step 5. With the default paths these are the lines:
 
@@ -258,8 +269,11 @@ Go on with step 8, and switch the timer on again only when all stacks run.
      `STATE_DIR/state/<stack>.json` of each. Then `gitmops run` deploys them. Keep the file
      of an orphan: it is not in the repository any more, so restore its `container.conf/`
      from your backup, too, and start it by hand.
-- **Only `STATE_DIR` is gone:** `gitmops adopt` takes over the running stacks without a
-  restart. It assumes that they already run what is in the repository now, and it skips
-  stacks that have no directory in `STACK_ROOT`, so read its output. If the stacks may
-  be behind the repository, use `gitmops run` instead, which deploys all of them again. It
-  refuses a stack that runs under another project name and prints the command to stop it.
+- **Only `STATE_DIR` is gone:** `gitmops run` deploys all stacks again. It refuses a stack
+  that runs under another project name and prints the command to stop it. Only if
+  `STACK_ROOT` did not move, you can use `gitmops adopt` instead, which takes over the
+  running stacks without a restart. It assumes that they already run what is in the
+  repository now, and it skips stacks that have no directory in `STACK_ROOT`, so read its
+  output.
+- **Only `REPO_DIR` is gone:** create it again as an empty directory and move the paths as
+  described above. gitmops clones the repository again.

@@ -47,6 +47,7 @@ fi
 install -m 0644 "$src/etc/gitmops.conf.example" "$dest/etc/gitmops/"
 install -m 0600 "$src/etc/secrets.example" "$dest/etc/gitmops/"
 echo "If gitmops.conf has other paths than the defaults, replace the paths in /$paths first."
+echo "If one of them is below /tmp or /var/tmp, move it before gitmops runs again: docs/temporary-paths.md"
 echo "Then run 'systemctl daemon-reload', or systemd may keep using an older gitmops.service."
 
 echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"
