@@ -238,11 +238,12 @@ check_gitmops -d "$new_state"
   the new place already has it from step 5, rename that copy first:
 
   ```sh
-  cp -aT <old directory> <new directory>
+  cp -aT <old directory> <new directory> && echo copied
   ```
 
-  Leave the rest of the stack alone, it may already have newer data in the new place. Then
-  correct the path in the stacks repository and deploy the stack.
+  If this does not print `copied`, solve the cause, delete the incomplete new directory and
+  copy again before you go on. Leave the rest of the stack alone, it may already have newer
+  data in the new place. Then correct the path in the stacks repository and deploy the stack.
 - Nothing else needs an old directory. In the same shell as before, this says for each one
   whether you can delete it. It keeps a directory that is still in use or has a new one
   inside, and one that a file in `container.conf/` or `secrets.env` names, for example as

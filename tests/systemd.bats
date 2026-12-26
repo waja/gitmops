@@ -18,7 +18,7 @@ cleanup() {
   systemctl daemon-reload
 }
 
-# Never touch files that this test did not create.
+# Never touch files or a unit that this test did not create.
 unused() {
   local path
   for path in "$ETC/$UNIT.service" "$ETC/$UNIT.service.d" "/var/lib/$UNIT" "$BASE" \
@@ -28,6 +28,10 @@ unused() {
       return 1
     }
   done
+  ! systemctl cat "$UNIT.service" >/dev/null 2>&1 || {
+    echo "$UNIT.service already exists"
+    return 1
+  }
 }
 
 setup() {
