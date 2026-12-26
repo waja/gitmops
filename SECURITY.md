@@ -131,7 +131,8 @@ read-only as well. `install.sh` creates it once and then leaves it alone.
 - Only if a stack builds images (`build:`), Docker has to write to `/root/.docker`.
   Before you commit such a stack, create the directory
   (`sudo mkdir -p -m 700 /root/.docker`), run `sudo systemctl edit gitmops.service`
-  and add it. This path is meant to come on top of the others:
+  and add it (if gitmops has its own `DOCKER_CONFIG`, use that directory instead). This
+  path is meant to come on top of the others:
 
   ```ini
   [Service]
