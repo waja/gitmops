@@ -11,7 +11,7 @@ ExecStart=/usr/local/bin/gitmops run
 SyslogIdentifier=gitmops
 
 # Everything is read-only, except the paths in gitmops.service.d/10-paths.conf.
-# Without that file the service cannot write at all. See SECURITY.md.
+# Without that file only the private /tmp is writable. See SECURITY.md.
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes

@@ -91,8 +91,8 @@ access to the hosts.
 By default, `gitmops.service` can only write to `/var/lib/gitmops`, `/srv/docker` and
 a private `/tmp` and `/var/tmp`. Everything else is read-only for it, apart from
 `/dev`, `/proc` and `/sys`, which `ProtectSystem=strict` leaves out. The two paths are
-in `/etc/systemd/system/gitmops.service.d/10-paths.conf`, and without that file the
-service cannot write at all. `install.sh` creates it once and then leaves it alone.
+in `/etc/systemd/system/gitmops.service.d/10-paths.conf`, and without that file they are
+read-only as well. `install.sh` creates it once and then leaves it alone.
 
 - If you changed `STATE_DIR`, `REPO_DIR` or `STACK_ROOT` in `gitmops.conf`, **replace**
   the paths in `10-paths.conf`. systemd adds up the paths of all drop-ins, so with
