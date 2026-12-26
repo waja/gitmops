@@ -66,7 +66,7 @@ renovate.json
 ```
 
 - `<hostname>` ist `hostname -s` des jeweiligen Hosts. Jeder Host sieht nur sein Unterverzeichnis.
-- **Secrets stehen nicht im Repo.** Sie liegen lokal in `/srv/docker/<stack>/secrets.env` (root:root, 0600) und werden in Compose per `env_file` mit `required: false` eingebunden. Der Reconciler lässt diese Datei unangetastet. SOPS/age bleibt eine spätere Option.
+- **Secrets stehen nicht im Repo.** Sie liegen lokal in `/srv/docker/<stack>/secrets.env` (root:root, 0600) und werden in Compose per `env_file` mit `required: false` eingebunden. Existiert die Datei, gibt der Reconciler sie zusätzlich nach `.env` als `--env-file` an Compose, damit auch Platzhalter wie `${MYSQL_PASSWORD}` gefüllt werden. Er schreibt sie nie. SOPS/age bleibt eine spätere Option.
 - Image-Tags sind **exakt gepinnt** (z. B. `traefik:3.8.2`). Renovate hebt sie an. Watchtower bleibt nur für unkritische, zustandslose Container per Opt-in-Label (`WATCHTOWER_LABEL_ENABLE=true`).
 
 ## Anforderungen an den Reconciler (`bin/gitmops`)
@@ -81,8 +81,9 @@ Ablauf pro Lauf:
 4. Reihenfolge: Stacks laufen sequentiell. Zuerst die Prioritätsstacks aus `STACK_ORDER_FIRST` (Default: `traefik watchtower`, in dieser Reihenfolge), danach alle übrigen alphabetisch. Das gilt für Neuinstallation und Updates gleichermaßen. Grund: Traefik legt das externe Netzwerk an, das die anderen Stacks nutzen. Endet ein Prioritätsstack nach Rollback weiterhin mit `failed`, werden die übrigen Stacks in diesem Lauf nicht angefasst und mit Status `skipped` markiert (CRIT bleibt am Prioritätsstack). Fehlt ein Prioritätsstack im Host-Verzeichnis, wird er übersprungen, das ist kein Fehler.
 5. Deploy eines geänderten Stacks:
    - Dateien nach `/srv/docker/<stack>/container.conf/` synchronisieren (`rsync` nur dieses Verzeichnis, `data/` und `secrets.env` bleiben unberührt) und die Symlinks `.env` und `docker-compose.yml` sicherstellen.
-   - Alle `docker compose`-Aufrufe verwenden beide Dateien: `docker compose -f container.conf/docker-compose.yml -f container.conf/production.yml`.
-   - `docker compose config -q` als Validierung. Bei Fehler: kein Neustart, Status `invalid`.
+   - Alle `docker compose`-Aufrufe verwenden beide Dateien und den Stack-Ordner als Projektverzeichnis: `docker compose --project-directory /srv/docker/<stack> -p <stack ohne Punkte> -f container.conf/docker-compose.yml -f container.conf/production.yml`. Ohne `--project-directory` läge `./data` in `container.conf/`. `-p` legt den Projektnamen fest, damit kein `name:` und kein `COMPOSE_PROJECT_NAME` einen anderen Stack trifft.
+   - Fehlt `production.yml` im Repo: kein Neustart, Status `invalid`, mit dem Vorschlag, eine leere Datei zu committen.
+   - `docker compose config -q` als Validierung. Bei Fehler oder wenn eine Variable nicht gesetzt ist (Compose würde nur warnen und einen leeren Wert einsetzen): kein Neustart, Status `invalid`.
    - `docker compose pull`. Bei Fehler: kein Neustart, Status `pull_failed`.
    - `docker compose down` (ohne `-v`), danach `docker compose up -d --wait --wait-timeout <N>`. Bei Stacks mit Opt-in für die Datenkopie liegt die Kopie von `data/` zwischen `down` und `up` (siehe unten).
    - Health-Gate mit Soak-Zeit: `--wait` reicht nicht, ein Container kann den Moment bestehen und Sekunden später ausfallen. Nach `up --wait` werden **alle** Container des Stacks `GRACE_SECONDS` lang beobachtet (Baseline direkt nach `up`, Abfrage nur über `docker inspect`). Das Gate schlägt fehl, sobald ein Container nicht mehr `running` ist, sein `RestartCount` über der Baseline liegt, `unhealthy` meldet oder verschwindet. Das gilt auch für Container mit Healthcheck. `GRACE_SECONDS=0` schaltet die Soak-Zeit ab. Absichtlich beendete Einmal-Container (Exit 0, `restart: "no"`) lassen das Gate nicht fehlschlagen. Details im Issue #40.

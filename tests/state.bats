@@ -182,6 +182,8 @@ FAKE
   add_stack app v2
   add_stack new
   commit_push change
+  # no deployment happens while docker compose does not work
+  docker_script '*' version 1
   run gm run
   p=$(jq -r .pending_since "$STATE_DIR/state/app.json")
   [[ $p =~ ^20[0-9-]+T[0-9:]+Z$ ]]

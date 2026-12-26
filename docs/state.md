@@ -31,23 +31,39 @@ form as invalid.
 | Field | Meaning |
 | --- | --- |
 | `stack` | stack name |
-| `status` | missing for a new stack that was never deployed, otherwise `ok`, `failed`, `rolled_back`, `invalid`, `pull_failed`, `skipped`, `held`, `orphan` |
+| `status` | missing for a new stack that was never deployed, otherwise `ok`, `failed`, `rolled_back`, `invalid`, `pull_failed`, `sync_failed`, `skipped`, `held`, `orphan` |
 | `tree` | tree hash of the last successfully deployed state. It stays the running state while a newer tree fails. |
 | `commit` | commit of that deployment |
 | `time` | when `status` last changed |
 | `failed_tree` | optional: tree hash that failed |
 | `ack` | optional: `{"tree": ..., "time": ...}`, the acknowledgement of a known failure |
+| `restarting_since` | optional: when the stack was taken down by a deployment that has not succeeded since |
 | `pending_since` | optional: since when a new tree waits to be deployed |
 
 ### `failed_tree`
 
 - Set together with `status` `failed` or `rolled_back`, to the tree that failed.
 - While the stack's tree in Git equals `failed_tree`, `run` does not try again
-  (no endless retry loop). `gitmops retry <stack>` deploys it again on request.
-- When the tree in Git changes, the next run deploys it. `failed_tree` stays
-  until that attempt ends: removed on success, replaced if it fails again.
-- Not set for `invalid` and `pull_failed`: nothing was restarted on the host,
-  so these are tried again on every run.
+  (no endless retry loop). `gitmops retry <stack>` will
+  deploy it again on request (not implemented yet).
+- When the tree in Git changes, the next run deploys it. `failed_tree` is removed
+  right before that attempt's `down`, and set again if it fails.
+- Not set for `invalid`, `pull_failed` and `sync_failed`: nothing was restarted
+  on the host, so these are tried again on every run. An older `failed_tree` stays.
+
+### `restarting_since`
+
+- Set right before `down`, removed only by a successful deployment or by `adopt`.
+  While it is set, `adopt` skips the stack, unless its status is `failed` or
+  `rolled_back` and the tree in Git is the `failed_tree`: that one `run` would not
+  deploy, so `adopt` can tell that it was repaired by hand. Without it (and
+  without a marker in `inflight/`) `adopt` records any status as `ok`, and `run`
+  does not deploy that tree any more. `adopt` only looks at stacks that are in the repo and have a
+  directory on the host.
+- While it is set, the stack may be down. So the next run deploys it even if the
+  tree in Git is the deployed `tree` again, but never the `failed_tree`.
+- It also covers a run that was killed in the middle, and later attempts that end
+  as `invalid`, `pull_failed` or `sync_failed`.
 
 ### `ack`
 
@@ -58,7 +74,8 @@ form as invalid.
   `failed_tree` and the status is still `failed` or `rolled_back`.
 - Removed on every new failure, also for the same tree (a `retry` that fails
   again), on a successful deployment and when a new deploy attempt for a changed
-  tree starts. It never applies to `invalid`, `pull_failed` or `skipped`.
+  tree starts. It never applies to `invalid`, `pull_failed`,
+  `sync_failed` or `skipped`.
 
 ### `pending_since`
 
@@ -72,6 +89,29 @@ form as invalid.
 - For a new stack the file holds only `stack` and `pending_since`. It is removed
   if the stack leaves the repo before it was ever deployed.
 
+### What ends a deploy attempt
+
+| Step that fails | Status | Host |
+| --- | --- | --- |
+| no `production.yml` in the repo, two stacks with the same project name, `config`, a variable that is not set, existing containers under another project name or from another directory | `invalid` | previous files*, nothing restarted |
+| copying the files or a link | `sync_failed` | previous files*, nothing restarted |
+| `pull` | `pull_failed` | previous files*, nothing restarted |
+| `down`, `up --wait` | `failed` | new files, the stack may be down (no rollback yet) |
+
+\* If putting them back fails too, `container.conf/` may be inconsistent.
+The marker then stays, and the next sync restores the files first.
+
+`gitmops run` exits with 1 if a deployment failed in that run or a wrong link keeps
+a stack from being `ok` again. If the tree goes
+back to the deployed one after `invalid`, `pull_failed` or `sync_failed`, the
+status is `ok` again without a restart, unless a link in the stack directory is
+wrong. If `restarting_since` is set or an unconfirmed marker is left, the stack is
+deployed again, with `down` and `up`.
+
+If a state file cannot be written, the run stops: a stack is only taken down once
+that is recorded, otherwise an interrupted deployment could not be made up for.
+Other stacks are not deployed then, and `last_ok` stays, so monitoring notices.
+
 `held` and its tree hash are defined together with `rollback` and `unhold`.
 
 ## `state/_repo.json`
@@ -81,13 +121,16 @@ form as invalid.
 | `status` | `ok` or `fetch_failed` |
 | `head` | HEAD of the local clone |
 | `time` | the last attempt, successful or not |
-| `last_ok` | the last `run` or `adopt` that got to its end |
+| `last_ok` | the last successful `run`, or `adopt` that skipped no stack for an unconfirmed or interrupted deployment |
 
-`last_ok` is set at the end of a run and kept unchanged by a run that fails to
-fetch or aborts later. A run counts as completed even if stacks failed: they
-have their own status. The field is missing until the first success. `status`
-`ok` only says that the fetch worked. Monitoring uses `last_ok`, not `time`, for
-the stale-run check, so neither failed fetches nor aborted runs look fresh.
+`last_ok` is set at the end of a run in which every attempted deployment
+succeeded, also if there was nothing to deploy. A run that fails to fetch, aborts
+later or cannot deploy a stack keeps the old value. A tree that failed before and
+is not tried again does not count: its stack has its own status, and an
+acknowledged failure must not make the runs look stale. The field is missing
+until the first success. `status` `ok` only says that the fetch worked.
+Monitoring uses `last_ok`, not `time`, for the stale-run check, so neither failed
+fetches nor failed runs look fresh.
 
 ## `backups/` and `inflight/`
 

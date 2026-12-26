@@ -52,3 +52,18 @@ not guessed.
 2. Whether the default `GRACE_SECONDS=15` stays, and the polling interval.
 3. The service timeout and timer interaction when a run takes `GRACE_SECONDS`
    per changed stack.
+
+## Stacks in a nested directory (nextcloud-docker-multiinstance)
+
+[nextcloud-docker-multiinstance](https://github.com/waja/nextcloud-docker-multiinstance)
+puts each instance into `/srv/docker/nextcloud/<instance>/`, one level deeper
+than gitmops expects. Until this is settled, keep such stacks out of the stacks
+repository; what is not in there is never touched.
+
+1. **Path.** Proposal: the repository stays flat (`hosts/<host>/<instance>/`),
+   and the local config maps a stack name to another directory below
+   `STACK_ROOT`. In the code only `stack_dir` knows the path. The checks for
+   symlinks would have to cover the extra level.
+2. **Shared compose file.** The instances link to one `docker-compose.yml`
+   outside their directory. The sync does not copy such links. Proposal: one
+   copy per instance in the stacks repository.

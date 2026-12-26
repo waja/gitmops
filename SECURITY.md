@@ -20,10 +20,8 @@ response time. Reports are acknowledged and handled on a best-effort basis.
 ## Trust model
 
 gitmops is designed to run as root and apply whatever the stacks repository
-contains; its systemd unit does not drop privileges. Deployment is not
-implemented yet, so today gitmops only fetches the repository and records
-state and does not run anything from it. Once deployment exists, a Compose file
-can mount host paths, publish ports and run privileged containers. Therefore:
+contains; its systemd unit does not drop privileges. A Compose file can mount
+host paths, publish ports and run privileged containers. Therefore:
 
 - Anyone who can modify the branch gitmops follows (directly or through an
   accepted pull request) can effectively execute commands as root on every host
@@ -43,6 +41,10 @@ can mount host paths, publish ports and run privileged containers. Therefore:
   gitmops runs as root, including via `sudo` or the systemd unit, only files
   owned by root are accepted, also with `-c`. The user who called `sudo` is not
   trusted (`SUDO_USER` is ignored).
+- The stack directories below `STACK_ROOT` and their `container.conf/` must be
+  writable only by trusted users. Compose runs as root and reads the files there,
+  so whoever can change them can execute commands as root, just like with the
+  branch. gitmops does not check these permissions.
 - Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
 - `STATE_DIR` is `0711` and `state/` is `0755` with `0644` JSON files, so a
