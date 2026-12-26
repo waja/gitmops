@@ -97,6 +97,7 @@ copy() {
           start_move "$new_s" "$new_r" "$new_t"
           grep -q "^STATE_DIR $state: " "$T/show"
           grep -q "^STACK_ROOT $stacks: " "$T/show"
+          [ "$(grep -c WRONG "$T/show")" -eq 0 ]
           copy
           cat "$T/copy"
           grep -qx "ALL COPIED, go on" "$T/copy"
@@ -290,6 +291,25 @@ copy() {
   run_block 'can be deleted' >"$T/clean"
   cat "$T/clean"
   grep -qx "KEEP $old_stacks: named in: $new_stacks/app/secrets.env" "$T/clean"
+}
+
+@test "temporary paths: nested new paths that cannot be copied are found before the stop" {
+  old_host outside
+  start_move "'$T/new/stacks/.state'" '$new_state/repo' "'$T/new/stacks'"
+  cat "$T/show"
+  grep -qx "WRONG: $new_state is inside $new_stacks" "$T/show"
+  grep -qx "WRONG: $new_repo is inside $new_stacks" "$T/show"
+
+  start_move "'$T/new/state'" '$old_repo/new' "'$T/new/state'"
+  cat "$T/show"
+  grep -qx "WRONG: $new_repo is inside $old_repo" "$T/show"
+  grep -qx "WRONG: $new_state is inside $new_stacks" "$T/show"
+
+  # Below the new STATE_DIR is fine, and so is a STACK_ROOT that stays.
+  start_move "'$T/new/state'" '$new_state/repo' '$new_state/stacks'
+  [ "$(grep -c WRONG "$T/show")" -eq 0 ]
+  start_move '$old_stacks/.state' '$new_state/repo' '$old_stacks'
+  [ "$(grep -c WRONG "$T/show")" -eq 0 ]
 }
 
 @test "temporary paths: two paths never share a new directory" {

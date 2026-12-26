@@ -110,8 +110,8 @@ read-only as well. `install.sh` creates it once and then leaves it alone.
   `StateDirectory=` is only for a `STATE_DIR` in `/var/lib`, which systemd then creates.
   Create all other directories yourself. If one is missing, the service fails with
   `status=226/NAMESPACE`, or skips it if the path starts with `-`.
-- If you already have a drop-in with `ReadWritePaths=` for these directories, move the
-  paths to `10-paths.conf` and delete them there.
+- If you already have another drop-in with `ReadWritePaths=` for these directories, add
+  the paths to `10-paths.conf` and delete them from the other drop-in.
 - After every change or update, run `sudo systemctl daemon-reload`. Until then, systemd
   may keep using an older unit without these restrictions. A run that is already active
   keeps the old ones until it ends. Then check what is loaded

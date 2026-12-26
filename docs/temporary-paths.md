@@ -9,9 +9,16 @@ You only need this page if `STATE_DIR`, `REPO_DIR` or `STACK_ROOT` in
 `/etc/gitmops/gitmops.conf` is below `/tmp` or `/var/tmp`, also through a symlink. With
 the default paths, or any other permanent ones, there is nothing to move. `install.sh`
 warns about paths that are written out in `gitmops.conf`. It does not run that file, so it
-does not see a path that comes from a variable or leads through a symlink. To check all
-three as gitmops sees them (this and step 1 run the file as root, as gitmops does, so make
-sure first that `gitmops status` does not refuse it):
+does not see a path that comes from a variable or leads through a symlink.
+
+The commands on this page run `gitmops.conf` as root, like gitmops does. So first make sure
+that it belongs to root and that nobody else can write to it:
+
+```sh
+ls -lL /etc/gitmops/gitmops.conf
+```
+
+Then check all three paths as gitmops sees them:
 
 ```sh
 sudo bash -c '. /etc/gitmops/gitmops.conf
@@ -63,7 +70,9 @@ others. Do not run `gitmops` by hand unless a step says so.
    new_stacks=/srv/docker
    ```
 
-   Check the result. It must say `stays` for exactly the paths you do not want to move:
+   Check the result. It must say `stays` for exactly the paths you do not want to move. If it
+   says `WRONG`, the copy in step 5 would fail: choose other paths, next to each other or
+   with the others inside `STATE_DIR`:
 
    ```sh
    new_state=$(realpath -m "$new_state")
@@ -73,6 +82,17 @@ others. Do not run `gitmops` by hand unless a step says so.
    show STATE_DIR "$old_state" "$new_state"
    show REPO_DIR "$old_repo" "$new_repo"
    show STACK_ROOT "$old_stacks" "$new_stacks"
+   # The old and the new path, then new ones that must not be inside the new path.
+   clash() {
+     [ "$1" != "$2" ] || return 0
+     case $2/ in "$1"/*) echo "WRONG: $2 is inside $1" ;; esac
+     for dir in "${@:3}"; do
+       case $dir/ in "$2"/*) echo "WRONG: $dir is inside $2" ;; esac
+     done
+   }
+   clash "$old_state" "$new_state"
+   clash "$old_repo" "$new_repo" "$new_state" "$new_stacks"
+   clash "$old_stacks" "$new_stacks" "$new_state" "$new_repo"
    ```
 
 2. Take the lock of gitmops, so that no run changes the files while you move them. If this
