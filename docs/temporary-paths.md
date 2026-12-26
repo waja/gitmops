@@ -47,6 +47,9 @@ others. Do not run `gitmops` by hand unless a step says so.
    finished=
    ```
 
+   If a drop-in of the service sets `DOCKER_HOST` or `DOCKER_CONTEXT`, set the same in this
+   shell. Otherwise the commands below reach another Docker.
+
    Then store the new ones. These are the defaults, change them if you want others. For a
    path that does not move, use the old one, for example `new_state=$old_state`:
 
@@ -96,11 +99,12 @@ others. Do not run `gitmops` by hand unless a step says so.
    entry stays, repair the stack first and do not move anything.
 
 4. Only if `STACK_ROOT` moves: stop all its stacks. Their containers use the old paths.
-   First look at what runs, and from which directory:
+   First look at what runs, and from which directory. The list is also kept in a file, in
+   case you lose this shell:
 
    ```sh
    gitmops status
-   docker compose ls -a
+   docker compose ls -a | tee ~/gitmops-stacks.txt
    ```
 
    gitmops deploys the stacks again in step 9, so repair a stack that is not `ok` before
@@ -124,13 +128,16 @@ others. Do not run `gitmops` by hand unless a step says so.
    ```sh
    copy_dir() {
      if [ "$1" = "$2" ]; then echo "stays: $1"; return 0; fi
-     case $finished in *"|$2|"*) echo "already copied: $2"; return 0 ;; esac
+     case $finished in
+       *"|$1>$2|"*) echo "already copied: $2"; return 0 ;;
+       *">$2|"*) echo "$2 is already used"; return 1 ;;
+     esac
      if [ ! -d "$1" ]; then echo "$1 does not exist"; return 1; fi
      case $2/ in "$1"/*) echo "$2 is inside $1"; return 1 ;; esac
      if [ -e "$2.incomplete" ]; then echo "delete $2.incomplete first"; return 1; fi
      if [ -e "$2" ] && [ -n "$(ls -A "$2")" ]; then echo "$2 is not empty"; return 1; fi
      mkdir -p "$(dirname "$2")" && cp -aT "$1" "$2.incomplete" &&
-       mv -T "$2.incomplete" "$2" && finished="$finished|$2|" && echo "copied: $1 -> $2"
+       mv -T "$2.incomplete" "$2" && finished="$finished|$1>$2|" && echo "copied: $1 -> $2"
    }
    copy_repo() {
      if [ "${old_repo#"$old_state"/}" = "${new_repo#"$new_state"/}" ]; then return 0; fi
@@ -237,6 +244,8 @@ check_gitmops -d "$new_state"
 
 If all of this is right and the applications have their data, switch the timer on again
 (`systemctl enable --now gitmops.timer`) and delete the old directories that can be deleted.
+The check does not see a path that Compose puts together from variables. If you use that,
+only rename the old directory, and delete it once every stack was deployed again.
 
 If a stack does not start in its new directory, repair it there instead of going back: the
 service cannot use the old paths any more. The old directory still has all files as they
@@ -245,38 +254,30 @@ cause is gone, delete the stack's file in `STATE_DIR/state/` and run `gitmops ru
 
 ## If the old files are already gone
 
-This happens, for example, when `/tmp` was emptied. Switch the timer and the service off
-as in step 1. If `STACK_ROOT` still exists below a temporary path, stop its stacks as in
-step 4. Then copy each of the three directories that still exists below a temporary path to
-its new place (`cp -aT <old> <new>`), and write the new paths into
-`/etc/gitmops/gitmops.conf` by hand, because the command of step 7 only prints them after a
-copy in step 5. With the default paths these are the lines:
+This happens, for example, when `/tmp` was emptied. In a root shell, create the missing
+directories again, empty:
 
 ```sh
-STATE_DIR=/var/lib/gitmops
-REPO_DIR=/var/lib/gitmops/repo
-STACK_ROOT=/srv/docker
+systemctl disable --now gitmops.timer
+systemctl stop gitmops.service
+. /etc/gitmops/gitmops.conf
+mkdir -p "${STATE_DIR:=/var/lib/gitmops}" "${REPO_DIR:-$STATE_DIR/repo}" "${STACK_ROOT:-/srv/docker}"
 ```
 
-Go on with step 8, and switch the timer on again only when all stacks run.
+Then do all steps above. They also move what is still there. In step 9, always run
+`gitmops run`, and mind these differences:
 
-- **`STACK_ROOT` is gone:** gitmops can only bring back `container.conf/`.
-  1. If `STATE_DIR` still exists, look into `STATE_DIR/inflight`. An entry there belongs to
-     an unfinished deployment in the lost directory, and gitmops refuses the stack as long
-     as it exists. There are no files left to restore, so delete the entry. The files from
-     before that deployment stay in `STATE_DIR/backups/<stack>/`.
-  2. Restore `data/` and `secrets.env` of every stack from your backup to the new
-     `STACK_ROOT`.
-  3. Stop the running containers as in step 4.
-  4. If `STATE_DIR` still exists, it says that the stacks are deployed, so delete
-     `STATE_DIR/state/<stack>.json` of each. Then `gitmops run` deploys them. Keep the file
-     of an orphan: it is not in the repository any more, so restore its `container.conf/`
-     from your backup, too, and start it by hand.
-- **Only `STATE_DIR` is gone:** `gitmops run` deploys all stacks again. It refuses a stack
-  that runs under another project name and prints the command to stop it. Only if
-  `STACK_ROOT` did not move, you can use `gitmops adopt` instead, which takes over the
-  running stacks without a restart. It assumes that they already run what is in the
-  repository now, and it skips stacks that have no directory in `STACK_ROOT`, so read its
-  output.
-- **Only `REPO_DIR` is gone:** create it again as an empty directory and move the paths as
-  described above. gitmops clones the repository again.
+- **`STACK_ROOT` was gone:** gitmops can only bring back `container.conf/`.
+  - In step 3, an entry belongs to an unfinished deployment in the lost directory. There
+    are no files left to restore, so delete the entry. The files from before that
+    deployment stay in `STATE_DIR/backups/<stack>/`.
+  - After step 5, restore `data/` and `secrets.env` of every stack from your backup to the
+    new `STACK_ROOT`. An orphan is not in the repository any more, so restore its
+    `container.conf/`, too.
+- **`STATE_DIR` was gone:** there is nothing to delete in step 6, and `gitmops run` deploys
+  all stacks again. It refuses a stack that runs under another project name and prints the
+  command to stop it. Only if `STACK_ROOT` does not move, you can use `gitmops adopt`
+  instead, which takes over the running stacks without a restart. It assumes that they
+  already run what is in the repository now, and it skips stacks that have no directory in
+  `STACK_ROOT`, so read its output.
+- **`REPO_DIR` was gone:** `gitmops run` clones the repository again.

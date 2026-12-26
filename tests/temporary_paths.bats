@@ -239,3 +239,40 @@ copy() {
   cat "$T/clean"
   grep -qx "KEEP $old_stacks: named in: $new_stacks/app/secrets.env" "$T/clean"
 }
+
+@test "temporary paths: two paths never share a new directory" {
+  old_host outside
+  start_move "'$T/new/same'" '$old_repo' "'$T/new/same'"
+  copy || true
+  grep -qx "$new_stacks is already used" "$T/copy"
+  grep -qx "STOP, do not go on" "$T/copy"
+  # The same copy again is still fine.
+  copy || true
+  grep -qx "already copied: $new_state" "$T/copy"
+  grep -qx "STOP, do not go on" "$T/copy"
+}
+
+@test "temporary paths: lost directories are created again and the rest is moved" {
+  local gone
+  systemctl() { :; }
+  for gone in STATE_DIR REPO_DIR STACK_ROOT; do
+    echo "gone: $gone"
+    rm -rf -- "${T:?}"
+    setup
+    old_host outside
+    rm -r "${!gone:?}"
+    run_block 'mkdir -p "${STATE_DIR:=' "s|/etc/gitmops/gitmops.conf|$T/gitmops.conf|"
+    start_move "'$T/new/state'" '$new_state/repo' "'$T/new/stacks'"
+    copy
+    cat "$T/copy"
+    grep -qx "ALL COPIED, go on" "$T/copy"
+    [ "$gone" = STATE_DIR ] || [ -e "$new_state/state/app.json" ]
+    [ "$gone" = STACK_ROOT ] || [ "$(cat "$new_stacks/app/data/file")" = precious ]
+    write_conf "$new_state" "$new_repo" "$new_stacks"
+    run_block 'exec 9>&-'
+    [ "$gone" = REPO_DIR ] || continue
+    (unset STATE_DIR REPO_DIR STACK_ROOT && gm run)
+    [ "$(git -C "$new_repo" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
+    [ "$(jq -r .status "$new_state/state/app.json")" = ok ]
+  done
+}

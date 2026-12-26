@@ -407,6 +407,7 @@ FAKE
   [ "$(cat "$d/etc/gitmops/gitmops.conf")" = keep ]
 }
 
+# shellcheck disable=SC2030 # every test has its own status
 @test "install.sh installs the writable paths once and keeps the admin's" {
   d="$T/dest"
   paths="$d/etc/systemd/system/gitmops.service.d/10-paths.conf"
@@ -431,6 +432,7 @@ install_with() {
   cp "$conf" "$T/conf.before"
   cp "$paths" "$T/paths.before"
   DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
+  # shellcheck disable=SC2031 # the caller's own test sets it
   [ "$status" -eq 0 ]
   cmp "$conf" "$T/conf.before"
   cmp "$paths" "$T/paths.before"
