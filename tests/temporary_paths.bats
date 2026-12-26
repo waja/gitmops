@@ -267,6 +267,7 @@ copy() {
     cat "$T/copy"
     grep -qx "ALL COPIED, go on" "$T/copy"
     [ "$gone" = STATE_DIR ] || [ -e "$new_state/state/app.json" ]
+    [ "$(stat -c %a "$old_state/gitmops.lock")" = 600 ]
     [ "$gone" = STACK_ROOT ] || [ "$(cat "$new_stacks/app/data/file")" = precious ]
     write_conf "$new_state" "$new_repo" "$new_stacks"
     run_block 'exec 9>&-'

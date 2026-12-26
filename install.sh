@@ -46,7 +46,8 @@ if [[ ! -e "$dest/$paths" && ! -L "$dest/$paths" ]]; then
 fi
 install -m 0644 "$src/etc/gitmops.conf.example" "$dest/etc/gitmops/"
 install -m 0600 "$src/etc/secrets.example" "$dest/etc/gitmops/"
-echo "If gitmops.conf has other paths than the defaults, replace the paths in /$paths first."
+echo "If gitmops.conf has other paths than the defaults, the service cannot write there yet:"
+echo "replace the paths in /$paths first."
 echo "If one of them is below /tmp or /var/tmp, move it before gitmops runs again: docs/temporary-paths.md"
 echo "Then run 'systemctl daemon-reload', or systemd may keep using an older gitmops.service."
 
@@ -58,7 +59,7 @@ echo "/etc/gitmops/gitmops.conf.example to gitmops.conf and adjust it."
 # that are written out, not variables or symlinks. The hint above covers those.
 conf="$dest/etc/gitmops/gitmops.conf"
 if [[ -f $conf ]]; then
-  temporary="$(sed -nE "s%^[[:space:]]*(export[[:space:]]+)?(STATE_DIR|REPO_DIR|STACK_ROOT)=[\"']?(/var)?/tmp([/\"';[:space:]].*)?\$%\2%p" "$conf" | sort -u | paste -sd ' ')"
+  temporary="$(sed -nE "s%^[[:space:]]*(export[[:space:]]+)?(STATE_DIR|REPO_DIR|STACK_ROOT)=[\"']?(/var)?/tmp([/\"';[:space:]].*)?\$%\2%p" "$conf" | sort -u | paste -sd ' ')" || :
   if [[ -n $temporary ]]; then
     echo "WARNING: gitmops.conf has a path below /tmp or /var/tmp: $temporary" >&2
     echo "The service cannot use it any more. Stop gitmops.timer and follow docs/temporary-paths.md." >&2

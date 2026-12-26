@@ -47,8 +47,8 @@ others. Do not run `gitmops` by hand unless a step says so.
    finished=
    ```
 
-   If a drop-in of the service sets `DOCKER_HOST` or `DOCKER_CONTEXT`, set the same in this
-   shell. Otherwise the commands below reach another Docker.
+   If a drop-in of the service sets `DOCKER_HOST`, `DOCKER_CONTEXT` or `DOCKER_CONFIG`, set
+   the same in this shell. Otherwise the commands below reach another Docker.
 
    Then store the new ones. These are the defaults, change them if you want others. For a
    path that does not move, use the old one, for example `new_state=$old_state`:
@@ -72,9 +72,10 @@ others. Do not run `gitmops` by hand unless a step says so.
    ```
 
 2. Take the lock of gitmops, so that no run changes the files while you move them. If this
-   prints `busy`, gitmops is running: wait and repeat the second line.
+   prints `busy`, gitmops is running: wait and repeat the last line.
 
    ```sh
+   (umask 077 && : >>"$old_state/gitmops.lock")
    exec 9>>"$old_state/gitmops.lock"
    flock -n 9 && echo locked || echo busy
    ```
@@ -99,6 +100,9 @@ others. Do not run `gitmops` by hand unless a step says so.
    entry stays, repair the stack first and do not move anything.
 
 4. Only if `STACK_ROOT` moves: stop all its stacks. Their containers use the old paths.
+   They are down until step 9, or longer if one does not start in the new directory: after
+   step 7 you can only repair it there, not go back.
+
    First look at what runs, and from which directory. The list is also kept in a file, in
    case you lose this shell:
 
@@ -150,7 +154,8 @@ others. Do not run `gitmops` by hand unless a step says so.
    ```
 
    After `STOP`, solve the cause and run the same commands again in the same shell. They
-   only repeat what is missing. The commands of steps 6 and 7 do nothing before that.
+   only repeat what is missing. The commands of steps 6 and 7 do nothing before that. If you
+   lose this shell before step 7, delete the new copies and start again at step 1.
 
 6. Only if `STACK_ROOT` moves: delete the state of every stack you stopped, in the **new**
    `STATE_DIR`, so that gitmops deploys it again. Keep `_repo.json`, and keep the file of
@@ -163,7 +168,8 @@ others. Do not run `gitmops` by hand unless a step says so.
    Up to here you can still give up. gitmops does not notice that you stopped the stacks,
    so delete these files in `$old_state/state/`, too, release the lock (`exec 9>&-`) and run
    `gitmops run`. It starts the stacks in the old directories. Start orphans there by hand,
-   and check with `docker compose ls` that everything from step 4 runs again.
+   check with `docker compose ls` that everything from step 4 runs again, and switch the
+   timer on again (`systemctl enable --now gitmops.timer`).
 
 7. Replace the paths in `/etc/gitmops/gitmops.conf` with the lines that this prints:
 
@@ -244,8 +250,9 @@ check_gitmops -d "$new_state"
 
 If all of this is right and the applications have their data, switch the timer on again
 (`systemctl enable --now gitmops.timer`) and delete the old directories that can be deleted.
-The check does not see a path that Compose puts together from variables. If you use that,
-only rename the old directory, and delete it once every stack was deployed again.
+The check does not see a path that Compose puts together from variables, or one in an
+included file outside `container.conf/`. If you use that, only rename the old directory, and
+delete it once every stack was deployed again.
 
 If a stack does not start in its new directory, repair it there instead of going back: the
 service cannot use the old paths any more. The old directory still has all files as they
@@ -277,13 +284,15 @@ Then do all steps above. They also move what is still there. In step 9, always r
   - In step 3, an entry belongs to an unfinished deployment in the lost directory. There
     are no files left to restore, so delete the entry. The files from before that
     deployment stay in `STATE_DIR/backups/<stack>/`.
+  - Do steps 4 and 6 even if `STACK_ROOT` does not move. Otherwise gitmops takes the stacks
+    for deployed and does not bring the files back.
   - After step 5, restore `data/` and `secrets.env` of every stack from your backup to the
     new `STACK_ROOT`. An orphan is not in the repository any more, so restore its
     `container.conf/`, too.
 - **`STATE_DIR` was gone:** if step 6 still finds a state file, delete it. `gitmops run`
-  deploys all stacks again. It refuses a stack that runs under another project name and prints the
-  command to stop it. Only if `STACK_ROOT` does not move, you can use `gitmops adopt`
-  instead, which takes over the running stacks without a restart. It assumes that they
-  already run what is in the repository now, and it skips stacks that have no directory in
-  `STACK_ROOT`, so read its output.
+  deploys all stacks again. It refuses a stack that runs under another project name and
+  prints the command to stop it. Only if `STACK_ROOT` does not move, you can use
+  `gitmops adopt` instead, which takes over the running stacks without a restart. It
+  assumes that they already run what is in the repository now, and it skips stacks that
+  have no directory in `STACK_ROOT`, so read its output.
 - **`REPO_DIR` was gone:** `gitmops run` clones the repository again.

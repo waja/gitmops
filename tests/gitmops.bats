@@ -463,6 +463,11 @@ install_with() {
     [[ $line =~ (STATE_DIR|REPO_DIR|STACK_ROOT) ]]
     [[ $output == *"WARNING: gitmops.conf has a path below /tmp or /var/tmp: ${BASH_REMATCH[1]}"$'\n'* ]]
   done
+  # A failed search does not make the installation fail.
+  printf '#!/bin/sh\nexit 1\n' >"$T/mocks/sed"
+  chmod +x "$T/mocks/sed"
+  install_with 'STATE_DIR=/tmp/a'
+  rm "$T/mocks/sed"
   install_with 'STATE_DIR=/tmp/a' 'REPO_DIR=/srv/repo' 'STACK_ROOT=/var/tmp/b'
   [[ $output == *"/var/tmp: STACK_ROOT STATE_DIR"$'\n'* ]]
 }
