@@ -203,10 +203,27 @@ check_gitmops
 
   If an old one is in the list, stop that stack, copy the data again, correct the path in
   the stacks repository and deploy it.
+- Nothing else needs an old directory. In the same shell as before, this says for each one
+  whether you can delete it. It keeps a directory that is still in use or has a new one
+  inside, and one that a file in `container.conf/` names, for example as `env_file`:
+
+  ```sh
+  for old in "$old_state" "$old_repo" "$old_stacks"; do
+    why=
+    for new in "$new_state" "$new_repo" "$new_stacks"; do
+      case $new/ in "$old"/*) why="$new is in use" ;; esac
+    done
+    files=$(grep -rlF -- "$old" "$new_stacks"/*/container.conf) && why="named in: $files"
+    [ -z "$why" ] && echo "can be deleted: $old" || echo "KEEP $old: $why"
+  done
+  ```
+
+  Correct a path that is named there in the stacks repository, too, and deploy the stack.
+  The service cannot read files below `/tmp` or `/var/tmp`. If the old path was behind a
+  symlink, also search for the name of the symlink.
 
 If all of this is right and the applications have their data, switch the timer on again
-(`systemctl enable --now gitmops.timer`) and delete the old directories that moved. Keep one
-as long as a path that stays is inside it.
+(`systemctl enable --now gitmops.timer`) and delete the old directories that can be deleted.
 
 If a stack does not start in its new directory, repair it there instead of going back: the
 service cannot use the old paths any more. The old directory still has all files as they
@@ -216,8 +233,18 @@ cause is gone, delete the stack's file in `STATE_DIR/state/` and run `gitmops ru
 ## If the old files are already gone
 
 This happens, for example, when `/tmp` was emptied. Switch the timer and the service off
-as in step 1, set the new paths as in steps 7 and 8, and switch the timer on again only
-when all stacks run.
+as in step 1. If one of the three directories still exists below a temporary path, copy it
+to its new place (`cp -aT <old> <new>`). Then write the new paths into
+`/etc/gitmops/gitmops.conf` by hand, because the command of step 7 only prints them after a
+copy in step 5. With the default paths these are the lines:
+
+```sh
+STATE_DIR=/var/lib/gitmops
+REPO_DIR=/var/lib/gitmops/repo
+STACK_ROOT=/srv/docker
+```
+
+Go on with step 8, and switch the timer on again only when all stacks run.
 
 - **`STACK_ROOT` is gone:** gitmops can only bring back `container.conf/`.
   1. If `STATE_DIR` still exists, look into `STATE_DIR/inflight`. An entry there belongs to

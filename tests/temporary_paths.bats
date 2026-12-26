@@ -19,6 +19,17 @@ block() {
     END { exit !found }' "$PAGE"
 }
 
+# run_block TEXT [SED]: runs that block in this shell, changed by the sed script. Fails if
+# the page has no such block.
+run_block() {
+  local code
+  code=$(block "$1") || {
+    echo "no block with: $1"
+    return 1
+  }
+  eval "$(sed "${2:-}" <<<"$code")"
+}
+
 # A deployed stack with data and secrets below $T/old. $1: the clone is inside or
 # outside STATE_DIR.
 old_host() {
@@ -46,34 +57,34 @@ write_conf() {
 # $3 (STACK_ROOT) as shell code.
 start_move() {
   systemctl() { :; }
-  eval "$(block 'old_state=$(realpath' | sed "s|/etc/gitmops/gitmops.conf|$T/gitmops.conf|")"
-  eval "$(block 'new_state=/var/lib/gitmops')"
+  run_block 'old_state=$(realpath' "s|/etc/gitmops/gitmops.conf|$T/gitmops.conf|"
+  run_block 'new_state=/var/lib/gitmops'
   eval "new_state=$1 new_repo=$2 new_stacks=$3"
-  eval "$(block 'show STATE_DIR')" >"$T/show"
-  eval "$(block 'flock -n 9')" >"$T/lock"
+  run_block 'show STATE_DIR' >"$T/show"
+  run_block 'flock -n 9' >"$T/lock"
   grep -qx locked "$T/lock"
 }
 
 # Step 5 in this shell, so that a repeated call knows what is done. Output in $T/copy.
 copy() {
-  eval "$(block 'copy_dir()')" >"$T/copy" 2>&1
+  run_block 'copy_dir()' >"$T/copy" 2>&1
 }
 
 @test "temporary paths: the defaults of the page are the defaults of gitmops" {
-  eval "$(block 'new_state=/var/lib/gitmops')"
+  run_block 'new_state=/var/lib/gitmops'
   [ "$new_state" = /var/lib/gitmops ]
   [ "$new_repo" = /var/lib/gitmops/repo ]
   [ "$new_stacks" = /srv/docker ]
 }
 
 @test "temporary paths: every combination of moved paths keeps the data and the state" {
-  local base=$T where state repo stacks new_s new_r new_t before
+  local where state repo stacks new_s new_r new_t before
   for where in inside outside; do
     for state in stays moves; do
       for repo in stays moves along; do
         for stacks in stays moves; do
           echo "clone $where: STATE_DIR $state, REPO_DIR $repo, STACK_ROOT $stacks"
-          T=$base
+          rm -rf -- "${T:?}"
           setup
           old_host "$where"
           before=$(cd "$T/old" && find . -type f -exec sha256sum {} +)
@@ -100,22 +111,23 @@ copy() {
 
           # gitmops finds everything at the paths that step 7 prints.
           sed -i '/^\(STATE_DIR\|REPO_DIR\|STACK_ROOT\)=/d' "$T/gitmops.conf"
-          eval "$(block "printf '%s=%q")" >>"$T/gitmops.conf"
-          eval "$(block 'exec 9>&-')"
+          run_block "printf '%s=%q" >>"$T/gitmops.conf"
+          run flock -n "$old_state/gitmops.lock" true
+          [ "$status" -ne 0 ]
+          run_block 'exec 9>&-'
+          flock -n "$old_state/gitmops.lock" true
           (unset STATE_DIR REPO_DIR STACK_ROOT && gm dry-run) >"$T/plan"
           cat "$T/plan"
           grep -qx "app: unchanged" "$T/plan"
           [ "$(git -C "$new_repo" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
 
           # Step 6: gitmops deploys the stack again.
-          eval "$(block 'rm "$new_state/state/<stack>.json"' | sed 's/<stack>/app/')"
+          run_block 'rm "$new_state/state/<stack>.json"' 's/<stack>/app/'
           (unset STATE_DIR REPO_DIR STACK_ROOT && gm dry-run) | grep -q '^app: would deploy'
-          rm -rf -- "${T:?}"
         done
       done
     done
   done
-  T=$base
 }
 
 @test "temporary paths: a copy that fails stops the move, and a repeated one goes on" {
@@ -136,9 +148,11 @@ copy() {
   [ "$(grep -c "ALL COPIED" "$T/copy")" -eq 0 ]
   [ ! -e "$new_stacks" ]
   # Steps 6 and 7 do nothing now.
-  eval "$(block 'rm "$new_state/state/<stack>.json"' | sed 's/<stack>/app/')" || true
+  code=$(block 'rm "$new_state/state/<stack>.json"')
+  eval "${code//<stack>/app}" || true
   [ -e "$new_state/state/app.json" ]
-  [ -z "$(eval "$(block "printf '%s=%q")")" ]
+  code=$(block "printf '%s=%q")
+  [ -z "$(eval "$code")" ]
 
   # Not on top of the incomplete copy.
   unset -f cp
@@ -190,4 +204,32 @@ copy() {
   copy
   grep -qx "stays: $T/old/state dir" "$T/copy"
   grep -qx "ALL COPIED, go on" "$T/copy"
+}
+
+@test "temporary paths: an old directory with a new one inside is not deleted" {
+  old_host outside
+  start_move "'$T/new/state'" '$new_state/repo' '$old_state/stacks'
+  copy
+  grep -qx "ALL COPIED, go on" "$T/copy"
+  run_block 'can be deleted' >"$T/clean"
+  cat "$T/clean"
+  grep -qx "KEEP $old_state: $new_stacks is in use" "$T/clean"
+  grep -qx "can be deleted: $old_repo" "$T/clean"
+  grep -qx "can be deleted: $old_stacks" "$T/clean"
+}
+
+@test "temporary paths: an old directory that stays or that a stack names is not deleted" {
+  old_host inside
+  mkdir -p "$STACK_ROOT/app/container.conf"
+  start_move '$old_state' '$old_repo' "'$T/new/stacks'"
+  copy
+  run_block 'can be deleted' >"$T/clean"
+  grep -qx "KEEP $old_state: $new_repo is in use" "$T/clean"
+  grep -qx "KEEP $old_repo: $new_repo is in use" "$T/clean"
+  grep -qx "can be deleted: $old_stacks" "$T/clean"
+
+  echo "# env_file: $old_stacks/app/more.env" >>"$new_stacks/app/container.conf/production.yml"
+  run_block 'can be deleted' >"$T/clean"
+  cat "$T/clean"
+  grep -qx "KEEP $old_stacks: named in: $new_stacks/app/container.conf/production.yml" "$T/clean"
 }
