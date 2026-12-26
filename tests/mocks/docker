@@ -14,7 +14,8 @@
 # "docker ps" (without compose) counts as stack "-", subcommand "ps": -.ps, -.ps.out.
 # So do "docker volume ls" (-.volume, -.volume.out) and "docker context inspect"
 # (-.context, -.context.out, by default a local socket), and "image inspect" as "image"
-# (-.image, -.image.out, by default an image without volumes). "docker ps" for the containers
+# (-.image, -.image.out, by default an image without volumes) and "volume inspect" as
+# "volume-inspect" (by default a volume of the local driver). "docker ps" for the containers
 # of one volume prints -.ps-volume.out. "compose config --format json" is subcommand
 # "config-json" and prints <stack>.config-json.out.
 # Anything else fails with 99 so unexpected calls are loud, and
@@ -80,9 +81,10 @@ if [[ ${1:-} == compose ]]; then
   done
   [[ -n $stack ]] || stack=${PWD##*/}
   [[ "$*" != "config --format json" ]] || sub=config-json
-elif [[ ${1:-} == ps || "${1:-} ${2:-}" == "volume ls" || "${1:-} ${2:-}" == "context inspect" || "${1:-} ${2:-}" == "image inspect" ]]; then
+elif [[ ${1:-} == ps || "${1:-} ${2:-}" == "volume ls" || "${1:-} ${2:-}" == "context inspect" || "${1:-} ${2:-}" == "image inspect" || "${1:-} ${2:-}" == "volume inspect" ]]; then
   stack=-
   sub=$1
+  [[ "$1 ${2:-}" != "volume inspect" ]] || sub=volume-inspect
 fi
 
 echo "${stack:--} $all_args" >>"$DOCKER_LOG"
@@ -128,12 +130,14 @@ out=$DOCKER_MOCK_DIR/$stack.$sub.out
 if [[ $sub == ps && "$*" == *"--filter volume="* ]]; then
   out=$DOCKER_MOCK_DIR/-.ps-volume.out
 fi
-if [[ $sub =~ ^(ps|volume|context|image|config-json)$ && -f $out ]]; then
+if [[ $sub =~ ^(ps|volume|volume-inspect|context|image|config-json)$ && -f $out ]]; then
   cat "$out"
 elif [[ $sub == context ]]; then
   echo unix:///var/run/docker.sock
 elif [[ $sub == image ]]; then
   echo null
+elif [[ $sub == volume-inspect ]]; then
+  jq -n --arg n "${!#}" '{Name: $n, Driver: "local", Mountpoint: "/var/lib/docker/volumes/\($n)/_data", Options: null}'
 fi
 if ((code != 0)); then
   if [[ -f $DOCKER_MOCK_DIR/$stack.$sub.err ]]; then

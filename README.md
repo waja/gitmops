@@ -278,6 +278,29 @@ for Docker variables there too.
    the command from the message and run `gitmops run` again: this starts the stack. If
    the stack in Git or one of these mounts changes before that, the confirmation is void
    and gitmops asks again.
+
+   The message also names the filesystems that hold the data, such as `nfs4 nas:/export`.
+   With a `secrets.env` it does not: look at them with `findmnt -T <path>`.
+   The confirmation counts only for these: if one is not mounted later, only the
+   directory below it is left, and gitmops does not start the stack. It knows a
+   filesystem by its UUID, one from the network by its source, so a reboot changes
+   nothing. Only a `tmpfs` is another one after a reboot, and empty. gitmops looks
+   once, right before the start, and only for a move.
+
+   If gitmops cannot tell which filesystem it is, for example because it has no UUID, you
+   cannot confirm. Then check it yourself and start the stack by hand. gitmops has put the
+   old files back, or none if there were none. So first copy the version from its own
+   clone, in `$STACK_ROOT/<stack>/` and with the options that gitmops uses itself:
+
+   ```sh
+   rsync -a --checksum --no-owner --no-group --delete --safe-links \
+     /var/lib/gitmops/repo/hosts/<new>/<stack>/container.conf/ container.conf/
+   ```
+
+   Then use the command from [Secrets](#secrets), with the stack name without dots for
+   `-p`, check the stack, and run `gitmops adopt`. It fetches the repository first and
+   records all stacks on the host as deployed. So nothing may be merged in between, and
+   `gitmops dry-run` must not list any other stack as waiting.
 7. Run `gitmops run` on the old host. The stack is an `orphan` there now: delete its
    state file as described for removed stacks above. Enable the timers again if they were
    enabled before. Keep the old `data/` until you are sure that you do not need it.
@@ -377,6 +400,7 @@ storage, there is nothing to copy: do not empty it.
 
 Keep the source volume until you are sure that you do not need it. Compose can warn that
 the volume was not created by Docker Compose, it uses it anyway.
+
 
 ## Stacks
 

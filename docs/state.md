@@ -29,8 +29,11 @@ form as invalid.
 
 `moved/<stack>` is written by hand, with the command from gitmops' message, before a
 stack that was moved here from another host may start. Its content stands for one move
-and one tree in Git with the volumes and paths Compose resolves for each service. If any
-of these changes, gitmops asks again. A successful deployment removes the file.
+and one tree in Git with the volumes and paths Compose resolves for each service, and for
+the filesystems that hold them (UUID or network source, and the path in it). If any
+of these changes, gitmops asks again. If a filesystem cannot be identified, no
+confirmation counts. A successful deployment removes the file.
+
 
 ## `state/<stack>.json`
 

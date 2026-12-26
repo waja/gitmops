@@ -953,15 +953,112 @@ moved_from() {
   done <<<"$out"
 }
 
+mount_table() {
+  findmnt -J -v -o TARGET,FSTYPE,SOURCE,UUID,FSROOT </dev/null 2>/dev/null 9>&-
+}
+
+# storage_of PATH: where a path is stored. First a line for people, the type and source
+# of the filesystem, then what identifies it, a line for the path itself and one for each
+# other filesystem mounted below it. Fails if that cannot be told for sure.
+#
+# If a mount is gone, the directory below it is still there, so the path alone says
+# nothing. A filesystem is known by its UUID, one without a device by its source
+# (nas:/export, pool/dataset), and the place in it by the path from its own root. Both
+# survive a reboot, and are the same in a unit that has its own mount namespace. The
+# content of a tmpfs does not survive, so a new one is another one. An overlay has
+# neither, so it cannot be told. Only those of running containers do not count, they come and
+# go below the directory of docker, and neither do installed snaps.
+storage_of() {
+  local path table autofs kind type id target place shown="" out="" seen=""
+  path=$(realpath -m -- "$1") || return 1
+  # An automount only shows its filesystem once someone has looked into it.
+  [[ -e $path/. ]] || true
+  table=$(mount_table) || return 1
+  autofs=$(jq -r --arg p "${path%/}/" '.. | objects | select(.fstype? == "autofs") | .target | select(startswith($p))' <<<"$table") || return 1
+  if [[ -n $autofs ]]; then
+    while IFS= read -r target; do
+      [[ -e $target/. ]] || true
+    done <<<"$autofs"
+    table=$(mount_table) || return 1
+  fi
+  # The tree follows the parents of the mounts, so that a mount that another one hides
+  # does not count.
+  out=$(jq -r --arg p "$path" '
+    def covers($t; $p): $t == "/" or $p == $t or ($p | startswith($t + "/"));
+    def at($p): ([.children[]? | select(covers(.target; $p))] | min_by(.target | length)) as $c |
+      if $c then $c | at($p) else del(.children) end;
+    def place($p): (if .target == "/" then $p else $p[(.target | length):] end) as $rel |
+      if .fsroot == "/" then (if $rel == "" then "/" else $rel end) else .fsroot + $rel end;
+    def id($p): [
+      if .uuid then ["uuid", .uuid]
+      elif .fstype | IN("proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs",
+        "tracefs", "configfs", "bpf", "mqueue", "hugetlbfs", "pstore", "efivarfs") then ["kernel", .fstype]
+      elif .fstype | IN("tmpfs", "ramfs") then ["boot", .target]
+      elif (.source // "") | startswith("/dev/") then ["device", .source]
+      elif (.source // "none") == "none" or .source == .fstype or .fstype == "autofs" then ["unknown", ""]
+      else ["source", .source] end,
+      [place($p), "\(.fstype) \(.source // "")"]] | add;
+    {children: .filesystems} as $all | ($all | at($p)) as $base |
+    if $base.target then
+      ($base | id($p)),
+      ([$all | .. | objects | .target? // empty | select(. != $p and startswith(($p | rtrimstr("/")) + "/"))] | unique[] as $t |
+        ($all | at($t)) | select(.target == $t) |
+        select((.fstype == "squashfs" and ($t | test("^(/var/lib/snapd)?/snap/"))) | not) |
+        select((.fstype == "overlay" and ($t | test("/overlay2/[^/]+/merged$|/rootfs/overlayfs/[^/]+$|/io[.]containerd[.].*/rootfs$"))) | not) |
+        select(.fstype | IN("tmpfs", "ramfs", "nsfs", "autofs", "rpc_pipefs", "binfmt_misc", "fusectl") | not) |
+        id($t) | select(.[0] != "kernel") |
+        select([.[0, 1]] != ($base | id($t))[0:2] or .[2] != ($base | place($t))) | .[2] += " at " + $t[($p | length):])
+    else ["unknown", "", "", ""] end | @tsv' <<<"$table") || return 1
+  while IFS=$'\t' read -r kind id place type; do
+    case $kind in
+      uuid | kernel | source) ;;
+      device)
+        printf -v target %b "$id"
+        id=$(blkid -s UUID -o value -- "$target" </dev/null 2>/dev/null 9>&-) && [[ -n $id ]] || return 1
+        kind=uuid
+        ;;
+      boot)
+        printf -v target %b "$id"
+        id=$(cat /proc/sys/kernel/random/boot_id && stat -f -c %i -- "$target" && stat -c '%d %W' -- "$target") || return 1
+        ;;
+      *) return 1 ;;
+    esac
+    shown=${shown:-$type}
+    seen+="$kind $id $place"$'\n'
+  done <<<"$out"
+  printf '%s\n%s' "$shown" "$seen"
+}
+
+# volume_storage NAME: storage_of for a volume. Docker mounts one with a type of its own,
+# such as nfs, itself, and "up" fails if it cannot. A bind mount in disguise is the same as
+# any other directory. The options can select the storage too (the server of an NFS volume),
+# so they count, but are not shown: some of them are credentials, which are left out.
+volume_storage() {
+  local out device
+  out=$(docker volume inspect --format '{{json .}}' "$1" </dev/null 2>/dev/null 9>&-) || return 1
+  device=$(jq -r '(.Options // {}) as $o |
+    if .Driver != "local" then empty
+    elif ($o.device // "") == "" then .Mountpoint // empty
+    elif ($o.type // "none") == "none" or (($o.o // "") | split(",") | any(. == "bind" or . == "rbind")) then $o.device
+    else empty end' <<<"$out") || return 1
+  if [[ -n $device ]]; then
+    storage_of "$device"
+  else
+    jq -r '"\(.Options.type // .Driver) \(.Options.device // "")", ([.Driver, (.Options // {} |
+      if .o then .o |= (split(",") | map(select(test("^(pass|password|password2|cred|credentials|secret)=") | not))) else . end)] | tojson)' <<<"$out"
+  fi
+}
+
 # data_problem STACK TREE: why a stack that is new on this host must not start with
 # the data it would find here, nothing if it may. Compose itself would use a volume
 # of another stack with only a warning, and create what is missing as empty. A stack
 # that was moved here only starts once someone has confirmed for exactly this move
-# and tree which service mounts which volume or path where: gitmops cannot know if the data
-# there is the right one and complete.
+# and tree which service mounts which volume or path where, and on which filesystem that
+# is: gitmops cannot know if the data there is the right one and complete.
 # "secrets" is the caller's, as for dc; with it, names and paths are not shown.
 data_problem() {
   local stack=$1 name dir mounts from added out kind service value target key subpath shown project list="" absent="" token
+  local stored storages="" unknown="" places="" void=""
   local -A owner=()
   name=$(project_name "$stack")
   dir=$(stack_dir "$stack")
@@ -1031,6 +1128,22 @@ data_problem() {
     fi
     if [[ $kind == bind && ! -e $value ]] || [[ $kind != bind && -z ${owner[$value]+x} ]]; then
       absent+="${absent:+, }$shown"
+    elif [[ -n $from ]]; then
+      if [[ $kind == bind ]]; then
+        stored=$(storage_of "$value") || stored=""
+      else
+        stored=$(volume_storage "$value") || stored=""
+      fi
+      if [[ -z $stored ]]; then
+        unknown+="${unknown:+, }$shown"
+      else
+        # The source of a filesystem can come from secrets.env, as a device in driver_opts.
+        out=${stored%%$'\n'*}
+        if [[ -z $secrets && ", $storages, " != *", $out, "* ]]; then
+          storages+="${storages:+, }$out"
+        fi
+      fi
+      places+="$kind $value"$'\n'"${stored#*$'\n'}"$'\n'
     fi
     list+="${list:+, }$shown"
   done <<<"$mounts"
@@ -1039,12 +1152,18 @@ data_problem() {
     echo "moved here from host $from, but this data is missing: $absent; copy it first, or create it empty if there is none"
     return 0
   fi
-  token=$(printf '%s\n' "$added" "$2" "$mounts" | sha256sum)
+  if [[ -n $unknown ]]; then
+    echo "moved here from host $from, but gitmops cannot tell for sure which filesystem holds this data, so it cannot be confirmed: $unknown; see \"Move a stack to another host\" in the README"
+    return 0
+  fi
+  token=$(printf '%s\n' "$added" "$2" "$mounts" "$places" | sha256sum)
   token=${token:0:12}
-  [[ $(cat "$STATE_DIR/moved/$stack" 2>/dev/null) != "$token" ]] || return 0
+  out=$(cat "$STATE_DIR/moved/$stack" 2>/dev/null) || out=""
+  [[ $out != "$token" ]] || return 0
+  [[ -z $out ]] || void=" (the one that is there does not fit: the version, a mount or a filesystem is another one)"
   [[ -d $STATE_DIR/moved ]] || mkdir -m 0700 "$STATE_DIR/moved"
-  printf 'moved here from host %s, waiting for a confirmation; it will use: %s; if these hold the right data and it is complete, confirm with: echo %s > %q\n' \
-    "$from" "$list" "$token" "$STATE_DIR/moved/$stack"
+  printf 'moved here from host %s, waiting for a confirmation%s; it will use: %s;%s if these hold the right data and it is complete, confirm with: echo %s > %q\n' \
+    "$from" "$void" "$list" "${storages:+ stored on: $storages;}" "$token" "$STATE_DIR/moved/$stack"
 }
 
 # Every stack needs a production.yml, so that a lost one is noticed and not

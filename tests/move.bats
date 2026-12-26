@@ -495,6 +495,210 @@ PY
   runs
 }
 
+# ---- the filesystem behind a path ------------------------------------------
+
+# mounted [MOUNT...]: the mounts of this host, "target fstype source uuid fsroot" below
+# a local "/", "-" for no uuid
+mounted() {
+  printf '%s\n' "$@" | jq -Rn '{filesystems: [{target: "/", fstype: "ext4", source: "/dev/vda1", uuid: "11-root", fsroot: "/",
+    children: [inputs | select(. != "") | split(" ") |
+      {target: .[0], fstype: .[1], source: .[2], uuid: (if .[3] == "-" then null else .[3] end), fsroot: .[4]}]}]}' >"$FINDMNT_OUT"
+}
+
+@test "a confirmation is void when a mount is gone and only the directory below it is left" {
+  moved
+  data=$STACK_ROOT/app/data
+  for mount in "$data nfs4 nas:/export - /" "$data cifs //nas/share - /sub" "$data xfs /dev/sdb1 22-disk /" \
+    "$data btrfs /dev/vdb 33-pool /@data" "$data zfs tank/app - /" "$data fuse.sshfs user@nas:/x - /" \
+    "$STACK_ROOT nfs4 nas:/srv - /" "$data ext4 /dev/vda1 11-root /elsewhere"; do
+    mounted "$mount"
+    refused "waiting for a confirmation"
+    read -r _ type source _ <<<"$mount"
+    [[ $output == *"stored on: "*"$type $source"*"; if these hold"* ]]
+    confirm
+    mounted
+    [ -d "$data" ]
+    refused "waiting for a confirmation (the one that is there does not fit"
+    [[ $output == *"stored on: ext4 /dev/vda1;"* ]]
+  done
+  # the same one is back
+  mounted "$mount"
+  runs
+}
+
+@test "a confirmation is void when another filesystem is mounted at the same place" {
+  moved
+  mounted "$STACK_ROOT/app/data ext4 /dev/sdb1 22-disk /"
+  refused "waiting for a confirmation"
+  confirm
+  mounted "$STACK_ROOT/app/data ext4 /dev/sdb1 33-disk /"
+  refused "waiting for a confirmation (the one that is there does not fit"
+  # the same disk with another device name after a reboot is no other filesystem
+  mounted "$STACK_ROOT/app/data ext4 /dev/sdc1 22-disk /"
+  runs
+}
+
+@test "a confirmation still counts in a mount namespace such as that of a systemd unit" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  # STACK_ROOT is mounted onto itself there
+  mounted "$STACK_ROOT ext4 /dev/vda1 11-root $STACK_ROOT"
+  runs
+}
+
+@test "a confirmation is void when a mount below the path is gone" {
+  moved
+  mounted "$STACK_ROOT/app/data/media nfs4 nas:/media - /" "$STACK_ROOT/app/data/run tmpfs tmpfs - /"
+  refused "waiting for a confirmation"
+  confirm
+  mounted
+  refused "waiting for a confirmation (the one that is there does not fit"
+  mounted "$STACK_ROOT/app/data/media nfs4 nas:/media - /"
+  runs
+}
+
+@test "a squashfs below the path counts, installed snaps do not" {
+  moved
+  mounted "$STACK_ROOT/app/data/set squashfs /dev/mopstest-none - /"
+  refused "cannot tell for sure which filesystem holds this data"
+  mounted "$STACK_ROOT/app/data/set squashfs nas:/set - /"
+  refused "waiting for a confirmation"
+  confirm
+  mounted
+  refused "waiting for a confirmation (the one that is there does not fit"
+  # a stack that mounts the whole host
+  mounts app_db /
+  mounted "/snap/core/1 squashfs /dev/loop1 - /" "/var/lib/snapd/snap/core/1 squashfs /dev/loop1 - /"
+  refused "waiting for a confirmation"
+  confirm
+  mounted "/snap/core/2 squashfs /dev/loop2 - /"
+  runs
+}
+
+@test "an overlay below the path cannot be confirmed, those of containers do not count" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  mounted "$STACK_ROOT/app/data/db overlay overlay - /"
+  refused "cannot tell for sure which filesystem holds this data"
+  mounted "$STACK_ROOT/app/data/docker/overlay2/abc/merged overlay overlay - /" \
+    "$STACK_ROOT/app/data/docker/rootfs/overlayfs/abc overlay overlay - /" \
+    "$STACK_ROOT/app/data/io.containerd.runtime.v2.task/moby/abc/rootfs overlay overlay - /"
+  runs
+}
+
+@test "with a secrets.env the message does not name the source of a filesystem" {
+  moved
+  echo PW=hunter2 >"$STACK_ROOT/app/secrets.env"
+  echo '{"Name": "app_db", "Driver": "local", "Mountpoint": "/x", "Options": {"type": "nfs", "o": "addr=192.0.2.1",
+    "device": ":/hunter2"}}' >"$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  mounted "$STACK_ROOT/app/data nfs4 nas:/hunter2 - /"
+  refused "it will use: bind mount of service web, volume db of service web; if these hold"
+  [[ $output != *hunter2* ]]
+  run grep hunter2 "$LOGGER_LOG"
+  [ "$status" -eq 1 ]
+  refused "waiting for a confirmation"
+  confirm
+  # it still counts
+  mounted
+  refused "waiting for a confirmation (the one that is there does not fit"
+}
+
+@test "a mount that another one hides does not count" {
+  moved
+  mounted "$STACK_ROOT/app/data nfs4 nas:/export - /"
+  refused "waiting for a confirmation"
+  confirm
+  mounted "$STACK_ROOT/app/data nfs4 nas:/export - /" "$STACK_ROOT xfs /dev/sdb1 22-disk /"
+  refused "waiting for a confirmation (the one that is there does not fit"
+  [[ $output == *"xfs /dev/sdb1"* ]]
+}
+
+@test "a moved stack does not start if its filesystem cannot be identified" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  for mount in "ext4 /dev/mopstest-none - /" "overlay overlay - /" "fuse none - /" "autofs systemd-1 - /"; do
+    mounted "$STACK_ROOT/app/data $mount"
+    refused "cannot tell for sure which filesystem holds this data, so it cannot be confirmed: bind mount of service web ($STACK_ROOT/app/data on /data);"
+  done
+  echo broken >"$FINDMNT_OUT"
+  refused "cannot tell for sure which filesystem"
+  mounted
+  runs
+}
+
+@test "a volume that is a bind mount in disguise is checked like one" {
+  moved
+  disk=$T/disk
+  mkdir "$disk"
+  jq -n --arg d "$disk" '{Name: "app_db", Driver: "local", Mountpoint: "/var/lib/docker/volumes/app_db/_data",
+    Options: {type: "none", o: "bind", device: $d}}' >"$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  mounted "$disk nfs4 nas:/export - /"
+  refused "stored on: ext4 /dev/vda1, nfs4 nas:/export;"
+  confirm
+  mounted
+  refused "waiting for a confirmation (the one that is there does not fit"
+  mounted "$disk nfs4 nas:/export - /"
+  runs
+}
+
+@test "a volume that docker mounts itself needs no filesystem on the host" {
+  moved
+  echo '{"Name": "app_db", "Driver": "local", "Mountpoint": "/x", "Options": {"type": "nfs", "o": "addr=192.0.2.1,password=hunter2",
+    "device": ":/export"}}' >"$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  refused "nfs :/export"
+  [[ $output != *hunter2* ]]
+  confirm
+  sed -i 's/export/other/' "$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  refused "waiting for a confirmation (the one that is there does not fit"
+  confirm
+  # another server, with the same export
+  sed -i 's/192.0.2.1/192.0.2.2/' "$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  refused "waiting for a confirmation (the one that is there does not fit"
+  confirm
+  # a password does not select anything
+  sed -i 's/hunter2/hunter3/' "$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  runs
+}
+
+@test "a volume that cannot be inspected is not confirmed" {
+  moved
+  docker_script - volume-inspect 1
+  refused "cannot tell for sure which filesystem holds this data, so it cannot be confirmed: volume db of service web"
+}
+
+@test "with real mounts: another mount at the same path is another place" {
+  real=$(PATH=${PATH#"$T/mocks:$BATS_TEST_DIRNAME/mocks:"} command -v findmnt)
+  unshare -rm true 2>/dev/null || skip "needs user namespaces"
+  # shellcheck source=bin/gitmops
+  source "$BATS_TEST_DIRNAME/../bin/gitmops"
+  mkdir -p "$T/disk/a" "$T/data dir"
+  export -f storage_of mount_table
+  # the filesystem below may have no UUID that can be read here
+  printf '#!/usr/bin/env bash\necho 11-disk\n' >"$T/mocks/blkid"
+  chmod +x "$T/mocks/blkid"
+  ln -s "$real" "$T/mocks/findmnt"
+  # shellcheck disable=SC2016 # for the inner shell
+  T="$T" run unshare -rm bash -euc '
+    cd "$T"
+    storage_of "$T/data dir" >none
+    mount --bind disk/a "data dir"
+    storage_of "$T/data dir" >bind
+    umount "data dir"
+    storage_of "$T/data dir" >none2
+    mount -t tmpfs tmpfs "data dir"
+    storage_of "$T/data dir" >tmpfs
+    cat none bind tmpfs
+    cmp none none2
+    grep -q "/disk/a$" bind
+    grep -q "/data dir$" none
+    grep -q "^boot " tmpfs'
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
 # ---- cleaning up an orphan -------------------------------------------------
 
 # cleanup: the command from the README, for the stack app
