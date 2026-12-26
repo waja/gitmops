@@ -449,7 +449,7 @@ ReadWritePaths=-/srv/docker' ]
   doc="$BATS_TEST_DIRNAME/../SECURITY.md"
   # The list item about /root/.docker, up to the next one.
   item=$(awk '/^- /{p = /\/root\/\.docker/} /^#/{p = 0} p' "$doc")
-  [[ "$item" == *'`build:`'* ]]
+  [[ "$item" == *$'`build:`'* ]]
   [[ "$item" == *'systemctl edit gitmops.service'* ]]
   [[ "$item" == *$'[Service]\n  ReadWritePaths=/root/.docker\n'* ]]
   [[ "$item" == *'runs as root'* ]]
