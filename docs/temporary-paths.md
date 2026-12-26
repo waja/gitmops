@@ -254,12 +254,18 @@ cause is gone, delete the stack's file in `STATE_DIR/state/` and run `gitmops ru
 
 ## If the old files are already gone
 
-This happens, for example, when `/tmp` was emptied. In a root shell, create the missing
-directories again, empty:
+This happens, for example, when `/tmp` was emptied. Open a root shell and make sure that
+gitmops does not run. The last command must list nothing, otherwise wait for it or stop it:
 
 ```sh
 systemctl disable --now gitmops.timer
 systemctl stop gitmops.service
+pgrep -af '[/ ]gitmops( |$)'
+```
+
+Only then create the missing directories again, empty:
+
+```sh
 . /etc/gitmops/gitmops.conf
 mkdir -p "${STATE_DIR:=/var/lib/gitmops}" "${REPO_DIR:-$STATE_DIR/repo}" "${STACK_ROOT:-/srv/docker}"
 ```
@@ -274,8 +280,8 @@ Then do all steps above. They also move what is still there. In step 9, always r
   - After step 5, restore `data/` and `secrets.env` of every stack from your backup to the
     new `STACK_ROOT`. An orphan is not in the repository any more, so restore its
     `container.conf/`, too.
-- **`STATE_DIR` was gone:** there is nothing to delete in step 6, and `gitmops run` deploys
-  all stacks again. It refuses a stack that runs under another project name and prints the
+- **`STATE_DIR` was gone:** if step 6 still finds a state file, delete it. `gitmops run`
+  deploys all stacks again. It refuses a stack that runs under another project name and prints the
   command to stop it. Only if `STACK_ROOT` does not move, you can use `gitmops adopt`
   instead, which takes over the running stacks without a restart. It assumes that they
   already run what is in the repository now, and it skips stacks that have no directory in
