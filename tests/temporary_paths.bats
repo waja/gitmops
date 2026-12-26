@@ -196,6 +196,22 @@ copy() {
   grep -qx "STOP, do not go on" "$T/copy"
 }
 
+@test "temporary paths: stacks inside STATE_DIR come along with it or move elsewhere" {
+  local new
+  for new in '$new_state/stacks' "'$T/new/stacks'"; do
+    rm -rf -- "${T:?}"
+    setup
+    old_host inside
+    mv "$STACK_ROOT" "$STATE_DIR/stacks"
+    write_conf "$STATE_DIR" "$REPO_DIR" "$STATE_DIR/stacks"
+    start_move "'$T/new/state'" '$new_state/repo' "$new"
+    copy
+    cat "$T/copy"
+    grep -qx "ALL COPIED, go on" "$T/copy"
+    [ "$(cat "$new_stacks/app/data/file")" = precious ]
+  done
+}
+
 @test "temporary paths: a path behind a symlink that already points to the new one stays" {
   old_host inside
   ln -s "$T/old" "$T/link"
@@ -269,11 +285,13 @@ copy() {
     [ "$gone" = STATE_DIR ] || [ -e "$new_state/state/app.json" ]
     [ "$(stat -c %a "$old_state/gitmops.lock")" = 600 ]
     [ "$gone" = STACK_ROOT ] || [ "$(cat "$new_stacks/app/data/file")" = precious ]
+    [ "$gone" = STATE_DIR ] ||
+      run_block 'rm "$new_state/state/<stack>.json"' 's/<stack>/app/'
     write_conf "$new_state" "$new_repo" "$new_stacks"
     run_block 'exec 9>&-'
-    [ "$gone" = REPO_DIR ] || continue
     (unset STATE_DIR REPO_DIR STACK_ROOT && gm run)
     [ "$(git -C "$new_repo" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
     [ "$(jq -r .status "$new_state/state/app.json")" = ok ]
+    [ -e "$new_stacks/app/container.conf/docker-compose.yml" ]
   done
 }

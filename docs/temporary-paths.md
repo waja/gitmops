@@ -48,7 +48,8 @@ others. Do not run `gitmops` by hand unless a step says so.
    ```
 
    If a drop-in of the service sets `DOCKER_HOST`, `DOCKER_CONTEXT` or `DOCKER_CONFIG`, set
-   the same in this shell. Otherwise the commands below reach another Docker.
+   the same in this shell. If your shell sets one that the service does not, `unset` it.
+   Otherwise the commands below reach another Docker.
 
    Then store the new ones. These are the defaults, change them if you want others. For a
    path that does not move, use the old one, for example `new_state=$old_state`:
@@ -126,8 +127,9 @@ others. Do not run `gitmops` by hand unless a step says so.
    Do not use `down -v`, it deletes volumes.
 
 5. Copy the directories that move, and keep the old ones for now. This skips every path
-   that stays, and a clone that already came along inside `STATE_DIR`. A new directory must
-   not exist yet, or must be empty. It only gets its name when its copy is complete:
+   that stays, and a clone or stacks that already came along inside `STATE_DIR`. A new
+   directory must not exist yet, or must be empty. It only gets its name when its copy is
+   complete:
 
    ```sh
    copy_dir() {
@@ -143,13 +145,13 @@ others. Do not run `gitmops` by hand unless a step says so.
      mkdir -p "$(dirname "$2")" && cp -aT "$1" "$2.incomplete" &&
        mv -T "$2.incomplete" "$2" && finished="$finished|$1>$2|" && echo "copied: $1 -> $2"
    }
-   copy_repo() {
-     if [ "${old_repo#"$old_state"/}" = "${new_repo#"$new_state"/}" ]; then return 0; fi
-     copy_dir "$old_repo" "$new_repo"
+   copy_unless_in_state() {
+     if [ "${1#"$old_state"/}" = "${2#"$new_state"/}" ]; then return 0; fi
+     copy_dir "$1" "$2"
    }
    copied=no
-   copy_dir "$old_state" "$new_state" && copy_repo &&
-     copy_dir "$old_stacks" "$new_stacks" && copied=yes
+   copy_dir "$old_state" "$new_state" && copy_unless_in_state "$old_repo" "$new_repo" &&
+     copy_unless_in_state "$old_stacks" "$new_stacks" && copied=yes
    [ "$copied" = yes ] && echo "ALL COPIED, go on" || echo "STOP, do not go on"
    ```
 
@@ -165,11 +167,13 @@ others. Do not run `gitmops` by hand unless a step says so.
    [ "$copied" = yes ] && rm "$new_state/state/<stack>.json"
    ```
 
-   Up to here you can still give up. gitmops does not notice that you stopped the stacks,
-   so delete these files in `$old_state/state/`, too, release the lock (`exec 9>&-`) and run
-   `gitmops run`. It starts the stacks in the old directories. Start orphans there by hand,
-   check with `docker compose ls` that everything from step 4 runs again, and switch the
-   timer on again (`systemctl enable --now gitmops.timer`).
+   Up to here you can still give up, but not if the version with these restrictions is
+   already installed: its service cannot use the old paths, so go on with the move.
+   Otherwise, delete these files in `$old_state/state/`, too, because gitmops does not
+   notice that you stopped the stacks. Release the lock (`exec 9>&-`) and run `gitmops run`.
+   It starts the stacks in the old directories. Start orphans there by hand, check with
+   `docker compose ls` that everything from step 4 runs again, and switch the timer on again
+   (`systemctl enable --now gitmops.timer`).
 
 7. Replace the paths in `/etc/gitmops/gitmops.conf` with the lines that this prints:
 
@@ -249,10 +253,10 @@ check_gitmops -d "$new_state"
   path was behind a symlink, also search for the name of the symlink.
 
 If all of this is right and the applications have their data, switch the timer on again
-(`systemctl enable --now gitmops.timer`) and delete the old directories that can be deleted.
-The check does not see a path that Compose puts together from variables, or one in an
-included file outside `container.conf/`. If you use that, only rename the old directory, and
-delete it once every stack was deployed again.
+(`systemctl enable --now gitmops.timer`) and rename the old directories that can be deleted.
+Delete them once every stack was deployed again: the check only finds the old path as it is
+written, not a relative one, one put together from variables or one in an included file
+elsewhere.
 
 If a stack does not start in its new directory, repair it there instead of going back: the
 service cannot use the old paths any more. The old directory still has all files as they
