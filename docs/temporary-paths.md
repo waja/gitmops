@@ -39,7 +39,8 @@ What happens if you do not move them:
 
 Do this before you update to a version with these restrictions, or at least before the
 service runs again. You can move one, two or all three paths, to the default ones or to
-others. Do not run `gitmops` by hand unless a step says so.
+others. Do not run `gitmops` by hand unless a step says so. Until you are done, do not remove
+or rename stacks in the stacks repository.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
    for a reboot, stop a run that may be active, and store the real old directories, without
@@ -57,9 +58,10 @@ others. Do not run `gitmops` by hand unless a step says so.
    finished=
    ```
 
-   If `gitmops.conf` or a drop-in of the service sets `DOCKER_HOST`, `DOCKER_CONTEXT` or
-   `DOCKER_CONFIG`, `export` the same in this shell. If your shell sets one that they do
-   not, `unset` it. Otherwise the commands below reach another Docker.
+   If `gitmops.conf` or a drop-in of the service sets one of `DOCKER_HOST`,
+   `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`, `DOCKER_TLS`, `DOCKER_TLS_VERIFY`
+   or `DOCKER_API_VERSION`, `export` the same in this shell. If your shell sets one that
+   they do not, `unset` it. Otherwise the commands below reach another Docker or none.
 
    Then store the new ones. These are the defaults, change them if you want others. For a
    path that does not move, use the old one, for example `new_state=$old_state`:
@@ -146,7 +148,8 @@ others. Do not run `gitmops` by hand unless a step says so.
    cd / && docker compose -p <project> down
    ```
 
-   Do not use `down -v`, it deletes volumes.
+   Do not use `down -v`, it deletes volumes. Then `docker compose ls -a` must not list any of
+   these stacks. If it still does, or prints an error, solve that before you copy anything.
 
 5. Copy the directories that move, and keep the old ones for now. This skips every path
    that stays, and a clone or stacks that already came along inside `STATE_DIR`. A new

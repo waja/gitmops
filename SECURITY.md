@@ -127,8 +127,8 @@ read-only as well. `install.sh` creates it once and then leaves it alone.
   private version of both, so it either fails with `status=226/NAMESPACE` or appears
   to work while nothing it writes reaches the host. If you have done so, see
   [Move away from temporary paths](docs/temporary-paths.md).
-- `STACK_ROOT` (default `/srv/docker`) must exist before the service starts, it cannot
-  create it.
+- `STACK_ROOT` (default `/srv/docker`) must exist before the first deployment, because the
+  service cannot create it.
 - Only if a stack builds images (`build:`), Docker has to write to `/root/.docker`.
   Before you commit such a stack, create the directory
   (`sudo mkdir -p -m 700 /root/.docker`), run `sudo systemctl edit gitmops.service`
