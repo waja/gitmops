@@ -18,11 +18,24 @@ cleanup() {
   systemctl daemon-reload
 }
 
+# Never touch files that this test did not create.
+unused() {
+  local path
+  for path in "$ETC/$UNIT.service" "$ETC/$UNIT.service.d" "/var/lib/$UNIT" "$BASE" \
+    "/root/$UNIT" "/var/tmp/$UNIT"; do
+    [[ ! -e $path && ! -L $path ]] || {
+      echo "$path already exists, delete it first if it is left from an earlier test"
+      return 1
+    }
+  done
+}
+
 setup() {
   [[ -n ${MOPSTEST_SYSTEMD:-} ]] || skip "set MOPSTEST_SYSTEMD=1 to test with the systemd of this host"
   # Asked for, so a host that cannot do it is an error and not a skipped test.
   ((EUID == 0)) && [[ -d /run/systemd/system ]]
-  cleanup
+  unused
+  created=1
   src="$BATS_TEST_DIRNAME/../systemd"
   paths="$ETC/$UNIT.service.d/10-paths.conf"
   mkdir -p "$ETC/$UNIT.service.d" "$BASE/docker" "$BASE/stacks" "$BASE/state" "/root/$UNIT"
@@ -48,7 +61,7 @@ PROBE
 }
 
 teardown() {
-  [[ -z ${MOPSTEST_SYSTEMD:-} ]] || cleanup
+  [[ -z ${created:-} ]] || cleanup
 }
 
 # Start the unit with the probe and set $output to the writable directories.

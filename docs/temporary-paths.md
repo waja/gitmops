@@ -35,9 +35,11 @@ others. Do not run `gitmops` by hand unless a step says so.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
    for a reboot, stop a run that may be active, and store the real old directories, without
-   symlinks:
+   symlinks. Remember if the first line says `enabled`, only then switch the timer on again
+   at the end:
 
    ```sh
+   systemctl is-enabled gitmops.timer
    systemctl disable --now gitmops.timer
    systemctl stop gitmops.service
    . /etc/gitmops/gitmops.conf
@@ -47,9 +49,9 @@ others. Do not run `gitmops` by hand unless a step says so.
    finished=
    ```
 
-   If a drop-in of the service sets `DOCKER_HOST`, `DOCKER_CONTEXT` or `DOCKER_CONFIG`, set
-   the same in this shell. If your shell sets one that the service does not, `unset` it.
-   Otherwise the commands below reach another Docker.
+   If `gitmops.conf` or a drop-in of the service sets `DOCKER_HOST`, `DOCKER_CONTEXT` or
+   `DOCKER_CONFIG`, `export` the same in this shell. If your shell sets one that they do
+   not, `unset` it. Otherwise the commands below reach another Docker.
 
    Then store the new ones. These are the defaults, change them if you want others. For a
    path that does not move, use the old one, for example `new_state=$old_state`:
@@ -128,8 +130,8 @@ others. Do not run `gitmops` by hand unless a step says so.
 
 5. Copy the directories that move, and keep the old ones for now. This skips every path
    that stays, and a clone or stacks that already came along inside `STATE_DIR`. A new
-   directory must not exist yet, or must be empty. It only gets its name when its copy is
-   complete:
+   directory must not exist yet, or must be empty, and it cannot be a mount point itself, so
+   use a directory below that. It only gets its name when its copy is complete:
 
    ```sh
    copy_dir() {
@@ -140,6 +142,7 @@ others. Do not run `gitmops` by hand unless a step says so.
      esac
      if [ ! -d "$1" ]; then echo "$1 does not exist"; return 1; fi
      case $2/ in "$1"/*) echo "$2 is inside $1"; return 1 ;; esac
+     if mountpoint -q "$2"; then echo "$2 is a mount point"; return 1; fi
      if [ -e "$2.incomplete" ]; then echo "delete $2.incomplete first"; return 1; fi
      if [ -e "$2" ] && [ -n "$(ls -A "$2")" ]; then echo "$2 is not empty"; return 1; fi
      mkdir -p "$(dirname "$2")" && cp -aT "$1" "$2.incomplete" &&
@@ -172,8 +175,8 @@ others. Do not run `gitmops` by hand unless a step says so.
    Otherwise, delete these files in `$old_state/state/`, too, because gitmops does not
    notice that you stopped the stacks. Release the lock (`exec 9>&-`) and run `gitmops run`.
    It starts the stacks in the old directories. Start orphans there by hand, check with
-   `docker compose ls` that everything from step 4 runs again, and switch the timer on again
-   (`systemctl enable --now gitmops.timer`).
+   `docker compose ls` that everything from step 4 runs again, and if the timer was enabled,
+   switch it on again (`systemctl enable --now gitmops.timer`).
 
 7. Replace the paths in `/etc/gitmops/gitmops.conf` with the lines that this prints:
 
@@ -199,7 +202,9 @@ others. Do not run `gitmops` by hand unless a step says so.
 
 9. Only if `STACK_ROOT` moved: `gitmops run` starts the stacks in their new directories.
    It waits until they are healthy and reports those that are not. gitmops does not
-   deploy orphans, start them by hand.
+   deploy orphans, start them by hand. Then compare `docker compose ls` with
+   `~/gitmops-stacks.txt`: a stack that somebody removed from the repository in the meantime
+   does not run, and gitmops does not report it. Start it by hand, too, if you still need it.
 
 10. If your monitoring calls `check_gitmops -d`, give it the new `STATE_DIR`.
 
@@ -229,8 +234,15 @@ check_gitmops -d "$new_state"
   docker inspect -f '{{.Name}}: {{range .Mounts}}{{.Source}} {{end}}' $(docker ps -aq)
   ```
 
-  If an old one is in the list, stop that stack, copy the data again, correct the path in
-  the stacks repository and deploy it.
+  If an old one is in the list, stop that stack and copy only this one directory again. If
+  the new place already has it from step 5, rename that copy first:
+
+  ```sh
+  cp -aT <old directory> <new directory>
+  ```
+
+  Leave the rest of the stack alone, it may already have newer data in the new place. Then
+  correct the path in the stacks repository and deploy the stack.
 - Nothing else needs an old directory. In the same shell as before, this says for each one
   whether you can delete it. It keeps a directory that is still in use or has a new one
   inside, and one that a file in `container.conf/` or `secrets.env` names, for example as
@@ -252,8 +264,9 @@ check_gitmops -d "$new_state"
   deploy the stack. The service cannot read files below `/tmp` or `/var/tmp`. If the old
   path was behind a symlink, also search for the name of the symlink.
 
-If all of this is right and the applications have their data, switch the timer on again
-(`systemctl enable --now gitmops.timer`) and rename the old directories that can be deleted.
+If all of this is right and the applications have their data, switch the timer on again if it
+was enabled before (`systemctl enable --now gitmops.timer`), and rename the old directories
+that can be deleted.
 Delete them once every stack was deployed again: the check only finds the old path as it is
 written, not a relative one, one put together from variables or one in an included file
 elsewhere.
@@ -266,9 +279,11 @@ cause is gone, delete the stack's file in `STATE_DIR/state/` and run `gitmops ru
 ## If the old files are already gone
 
 This happens, for example, when `/tmp` was emptied. Open a root shell and make sure that
-gitmops does not run. The last command must list nothing, otherwise wait for it or stop it:
+gitmops does not run. Remember if the first line says `enabled`, in step 1 it does not any
+more. The last command must list nothing, otherwise wait for it or stop it:
 
 ```sh
+systemctl is-enabled gitmops.timer
 systemctl disable --now gitmops.timer
 systemctl stop gitmops.service
 pgrep -af '[/ ]gitmops( |$)'

@@ -179,6 +179,14 @@ copy() {
   grep -qx "$new_stacks is not empty" "$T/copy"
   grep -qx "STOP, do not go on" "$T/copy"
   [ "$(find "$new_stacks" -type f)" = "$new_stacks/app/file" ]
+
+  # A mount point cannot be replaced by the finished copy, so nothing is copied.
+  rm -r "$new_stacks/app"
+  mountpoint() { [ "${*: -1}" = "$new_stacks" ]; }
+  copy || true
+  grep -qx "$new_stacks is a mount point" "$T/copy"
+  grep -qx "STOP, do not go on" "$T/copy"
+  [ ! -e "$new_stacks.incomplete" ]
 }
 
 @test "temporary paths: no copy into the old directory itself or of a missing one" {
