@@ -61,16 +61,23 @@ is not below a temporary path, and do not run `gitmops` by hand unless a step sa
    the files of that stack or finishes its deployment. Then start again at step 2. If the
    entry stays, repair the stack first and do not move anything.
 
-4. Only if `STACK_ROOT` moves: stop every stack in its **old** directory. Its containers
-   use the old paths, and gitmops refuses to deploy a stack that still has containers
-   from another directory. `-p` takes the stack name without dots. If `docker compose ls`
-   shows the stack under another name, use that one here. If the stack has a
-   `secrets.env`, run `export COMPOSE_ENV_FILES=.env,secrets.env` first, and
-   `unset COMPOSE_ENV_FILES` afterwards.
+4. Only if `STACK_ROOT` moves: stop all its stacks. Their containers use the old paths.
+   First look at what runs, and from which directory:
 
    ```sh
-   cd "$old_stacks/<stack>"
-   docker compose -p <stack> -f docker-compose.yml -f container.conf/production.yml down
+   gitmops status
+   docker compose ls -a
+   ```
+
+   gitmops deploys the stacks again in step 9, so repair a stack that is not `ok` before
+   you go on. The project name of a stack is its directory name without dots. If another
+   directory already uses that name, gitmops will refuse the stack: solve that first, too.
+
+   Then stop each stack under the project name from the list, those in
+   `STACK_ORDER_FIRST` (such as `traefik`) last, because others may use their networks:
+
+   ```sh
+   cd / && docker compose -p <project> down
    ```
 
    Do not use `down -v`, it deletes volumes.
@@ -87,10 +94,22 @@ is not below a temporary path, and do not run `gitmops` by hand unless a step sa
    Copy `$old_repo` to `/var/lib/gitmops/repo` in the same way if it is not inside
    `$old_state`.
 
-6. Set the new paths in `/etc/gitmops/gitmops.conf`. `REPO_DIR` is a setting of its own,
-   it does not follow `STATE_DIR` if it is set.
+6. Only if `STACK_ROOT` moves: delete the state of every stack you stopped, in the **new**
+   `STATE_DIR`, so that gitmops deploys it again. Keep `_repo.json`, and keep the file of
+   a stack that `gitmops status` showed as `orphan`:
 
-7. Install the new version. Make sure that
+   ```sh
+   rm /var/lib/gitmops/state/<stack>.json
+   ```
+
+7. Set the new paths in `/etc/gitmops/gitmops.conf`. `REPO_DIR` is a setting of its own,
+   it does not follow `STATE_DIR` if it is set. Then release the lock:
+
+   ```sh
+   exec 9>&-
+   ```
+
+8. Install the new version. Make sure that
    `/etc/systemd/system/gitmops.service.d/10-paths.conf` contains exactly the new paths
    (the defaults already do), and that no other drop-in still names an old one:
 
@@ -99,17 +118,11 @@ is not below a temporary path, and do not run `gitmops` by hand unless a step sa
    systemctl daemon-reload
    ```
 
-8. Only if `STACK_ROOT` moved: start every stack in its new directory, with the command
-   from step 4, the stack name without dots, and `up -d` instead of `down`. gitmops does
-   not do it, because nothing changed in Git.
+9. Only if `STACK_ROOT` moved: `gitmops run` starts the stacks in their new directories.
+   It waits until they are healthy and reports those that are not. gitmops does not
+   deploy orphans, start them by hand.
 
-9. If your monitoring calls `check_gitmops -d`, give it the new `STATE_DIR`.
-
-10. Release the lock:
-
-    ```sh
-    exec 9>&-
-    ```
+10. If your monitoring calls `check_gitmops -d`, give it the new `STATE_DIR`.
 
 ## Check the result
 
@@ -128,18 +141,35 @@ check_gitmops
 - After the start, `last_ok` in `STATE_DIR/state/_repo.json` has the time of this run.
   That shows that the service and the host use the same files.
 
-Then start the timer again (`systemctl start gitmops.timer`) and delete the old
-directories.
+Only if `gitmops status` shows every stack as `ok` and the applications have their data,
+start the timer again (`systemctl start gitmops.timer`) and delete the old directories.
+
+## Go back
+
+As long as the old directories exist, you can return to them. Leave the timer stopped:
+the service cannot see the old paths, only `gitmops run` by hand can.
+
+1. If `STACK_ROOT` moved, stop the stacks as in step 4. What the applications wrote since
+   the move is only in the new directories.
+2. Put the old paths back into `/etc/gitmops/gitmops.conf`, and into the call of
+   `check_gitmops -d`.
+3. If `STACK_ROOT` moved, delete `state/<stack>.json` of the stopped stacks in the old
+   `STATE_DIR` and run `gitmops run`.
 
 ## If the old files are already gone
 
-This happens, for example, when `/tmp` was emptied. Set the new paths as in steps 6 and 7.
+This happens, for example, when `/tmp` was emptied. Set the new paths as in steps 7 and 8.
 
-- **`STACK_ROOT` is gone:** gitmops can only bring back `container.conf/`. Restore `data/`
-  and `secrets.env` of every stack from your backup to the new `STACK_ROOT` first, and
-  take the running containers down by hand. If `STATE_DIR` still exists, it says that the
-  stacks are deployed, so delete `STATE_DIR/state/<stack>.json` of each. Then
-  `gitmops run` deploys them.
+- **`STACK_ROOT` is gone:** gitmops can only bring back `container.conf/`.
+  1. If `STATE_DIR` still exists, look into `STATE_DIR/inflight`. An entry there belongs to
+     an unfinished deployment in the lost directory, and gitmops refuses the stack as long
+     as it exists. There are no files left to restore, so delete the entry. The files from
+     before that deployment stay in `STATE_DIR/backups/<stack>/`.
+  2. Restore `data/` and `secrets.env` of every stack from your backup to the new
+     `STACK_ROOT`.
+  3. Stop the running containers as in step 4.
+  4. If `STATE_DIR` still exists, it says that the stacks are deployed, so delete
+     `STATE_DIR/state/<stack>.json` of each. Then `gitmops run` deploys them.
 - **Only `STATE_DIR` is gone:** `gitmops adopt` takes over the running stacks without a
   restart. It assumes that they already run what is in the repository now, and it skips
   stacks that have no directory in `STACK_ROOT`, so read its output. If the stacks may
