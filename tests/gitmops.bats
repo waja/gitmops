@@ -420,6 +420,57 @@ FAKE
   [ "$(cat "$paths")" = keep ]
 }
 
+# install_with LINE...: runs install.sh over an existing gitmops.conf and 10-paths.conf.
+# Both must stay as they are.
+install_with() {
+  local d="$T/dest"
+  local conf="$d/etc/gitmops/gitmops.conf" paths="$d/etc/systemd/system/gitmops.service.d/10-paths.conf"
+  mkdir -p "${conf%/*}" "${paths%/*}"
+  printf '%s\n' "$@" >"$conf"
+  printf '%s\n' '[Service]' 'ReadWritePaths=/data' >"$paths"
+  cp "$conf" "$T/conf.before"
+  cp "$paths" "$T/paths.before"
+  DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 0 ]
+  cmp "$conf" "$T/conf.before"
+  cmp "$paths" "$T/paths.before"
+}
+
+@test "install.sh does not warn about default and other permanent paths" {
+  DESTDIR="$T/new" run "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 0 ]
+  [[ $output != *WARNING* ]]
+  # The hint for paths that install.sh cannot see is always there.
+  [[ $output == *docs/temporary-paths.md* ]]
+
+  install_with "$(cat "$BATS_TEST_DIRNAME/../etc/gitmops.conf.example")"
+  [[ $output != *WARNING* ]]
+  install_with 'STATE_DIR=/data/gitmops' 'REPO_DIR="/data/tmp/repo"' "STACK_ROOT='/srv/stacks'"
+  [[ $output != *WARNING* ]]
+  install_with 'STATE_DIR=/tmpfiles/gitmops' 'STACK_ROOT=/var/tmpdata' '#STATE_DIR=/tmp/old' \
+    'OTHER_DIR=/tmp/other' 'MY_STATE_DIR=/tmp/x'
+  [[ $output != *WARNING* ]]
+}
+
+@test "install.sh warns about paths below /tmp and /var/tmp" {
+  local line
+  for line in 'STATE_DIR=/tmp/gitmops' 'REPO_DIR="/var/tmp/repo"' "STACK_ROOT='/tmp'" \
+    '  export STATE_DIR=/var/tmp/state # comment' 'STACK_ROOT=/tmp;'; do
+    install_with 'REPO_URL=x' "$line"
+    echo "$line: $output"
+    [[ $line =~ (STATE_DIR|REPO_DIR|STACK_ROOT) ]]
+    [[ $output == *"WARNING: gitmops.conf has a path below /tmp or /var/tmp: ${BASH_REMATCH[1]}"$'\n'* ]]
+  done
+  install_with 'STATE_DIR=/tmp/a' 'REPO_DIR=/srv/repo' 'STACK_ROOT=/var/tmp/b'
+  [[ $output == *"/var/tmp: STACK_ROOT STATE_DIR"$'\n'* ]]
+}
+
+@test "install.sh does not run gitmops.conf" {
+  install_with "touch '$T/ran'" "STATE_DIR=/tmp/\$(touch '$T/ran')" 'exit 3'
+  [[ $output == *WARNING*STATE_DIR* ]]
+  [ ! -e "$T/ran" ]
+}
+
 # What systemd makes of these files is tested in systemd.bats.
 @test "gitmops.service is read-only, only 10-paths.conf allows the default paths" {
   units="$BATS_TEST_DIRNAME/../systemd"

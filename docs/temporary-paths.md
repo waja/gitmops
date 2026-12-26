@@ -7,7 +7,10 @@ to it.
 
 You only need this page if `STATE_DIR`, `REPO_DIR` or `STACK_ROOT` in
 `/etc/gitmops/gitmops.conf` is below `/tmp` or `/var/tmp`, also through a symlink. With
-the default paths, or any other permanent ones, there is nothing to move. To check:
+the default paths, or any other permanent ones, there is nothing to move. `install.sh`
+warns about paths that are written out in `gitmops.conf`. It does not run that file, so it
+does not see a path that comes from a variable or leads through a symlink. To check all
+three as gitmops sees them:
 
 ```sh
 sudo bash -c '. /etc/gitmops/gitmops.conf

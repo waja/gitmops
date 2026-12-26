@@ -53,3 +53,14 @@ echo "Then run 'systemctl daemon-reload', or systemd may keep using an older git
 echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"
 echo "enable gitmops.timer. To try 'gitmops adopt', 'dry-run' and 'status', copy"
 echo "/etc/gitmops/gitmops.conf.example to gitmops.conf and adjust it."
+
+# gitmops.conf is shell code, so it is only searched here and never run. This finds paths
+# that are written out, not variables or symlinks. The hint above covers those.
+conf="$dest/etc/gitmops/gitmops.conf"
+if [[ -f $conf ]]; then
+  temporary="$(sed -nE "s%^[[:space:]]*(export[[:space:]]+)?(STATE_DIR|REPO_DIR|STACK_ROOT)=[\"']?(/var)?/tmp([/\"';[:space:]].*)?\$%\2%p" "$conf" | sort -u | paste -sd ' ')"
+  if [[ -n $temporary ]]; then
+    echo "WARNING: gitmops.conf has a path below /tmp or /var/tmp: $temporary" >&2
+    echo "The service cannot use it any more. Stop gitmops.timer and follow docs/temporary-paths.md." >&2
+  fi
+fi
