@@ -46,8 +46,8 @@ if [[ ! -e "$dest/$paths" && ! -L "$dest/$paths" ]]; then
 fi
 install -m 0644 "$src/etc/gitmops.conf.example" "$dest/etc/gitmops/"
 install -m 0600 "$src/etc/secrets.example" "$dest/etc/gitmops/"
-echo "Run 'systemctl daemon-reload' now, or systemd may keep using an older gitmops.service."
-echo "If gitmops.conf has other paths than the defaults, put them into /$paths."
+echo "If gitmops.conf has other paths than the defaults, replace the paths in /$paths first."
+echo "Then run 'systemctl daemon-reload', or systemd may keep using an older gitmops.service."
 
 echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"
 echo "enable gitmops.timer. To try 'gitmops adopt', 'dry-run' and 'status', copy"
