@@ -5,9 +5,10 @@
 `/var/tmp`, which are deleted after every run. Files the host has there are invisible
 to it.
 
-You only need this page if `STATE_DIR`, `REPO_DIR` or `STACK_ROOT` in
+You only have to move data if `STATE_DIR`, `REPO_DIR` or `STACK_ROOT` in
 `/etc/gitmops/gitmops.conf` is below `/tmp` or `/var/tmp`, also through a symlink. With
-the default paths, or any other permanent ones, there is nothing to move. `install.sh`
+the default paths, or any other permanent ones, only
+[check for other files](#other-files-below-tmp) that the service needs. `install.sh`
 warns about paths that are written out in `gitmops.conf`. It does not run that file, so it
 does not see a path that comes from a variable or leads through a symlink.
 
@@ -21,8 +22,9 @@ ls -lL /etc/gitmops/gitmops.conf
 Then check all three paths as gitmops sees them:
 
 ```sh
-sudo bash -c '. /etc/gitmops/gitmops.conf
-  realpath -m "${STATE_DIR:=/var/lib/gitmops}" "${REPO_DIR:-$STATE_DIR/repo}" "${STACK_ROOT:-/srv/docker}"'
+sudo bash -c 'STATE_DIR=/var/lib/gitmops REPO_DIR= STACK_ROOT=/srv/docker
+  . /etc/gitmops/gitmops.conf
+  realpath -m "$STATE_DIR" "${REPO_DIR:-$STATE_DIR/repo}" "$STACK_ROOT"'
 ```
 
 What happens if you do not move them:
@@ -35,12 +37,31 @@ What happens if you do not move them:
 - If the path is in `ReadWritePaths`, the service does not start at all
   (`status=226/NAMESPACE`).
 
+## Other files below `/tmp`
+
+The service does not see any other host file there either, whatever the three paths are. That
+matters for files that Compose reads itself (`env_file`, `include`, `extends`, the files of
+`configs` and `secrets`, a build context) and for a Docker socket in `DOCKER_HOST`. The next
+deployment of such a stack would be `invalid` or could not reach Docker. This lists the files
+that name such a path:
+
+```sh
+sudo bash -c 'STATE_DIR=/var/lib/gitmops REPO_DIR= STACK_ROOT=/srv/docker
+  . /etc/gitmops/gitmops.conf
+  grep -rlsF /tmp/ "$STACK_ROOT"/*/container.conf "$STACK_ROOT"/*/secrets.env \
+    /etc/gitmops/gitmops.conf /etc/systemd/system/gitmops.service.d'
+```
+
+Move what the service needs to a permanent directory and correct the path. Volumes and paths
+inside a container are not affected, because Docker handles those itself.
+
 ## Move the data
 
 Do this before you update to a version with these restrictions, or at least before the
 service runs again. You can move one, two or all three paths, to the default ones or to
 others. Do not run `gitmops` by hand unless a step says so. Until you are done, do not remove
-or rename stacks in the stacks repository.
+or rename stacks in the stacks repository. If the old directories are still there, run
+`gitmops run` once before step 1: then gitmops already knows what was removed before.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
    for a reboot, stop a run that may be active, and store the real old directories, without
@@ -51,10 +72,11 @@ or rename stacks in the stacks repository.
    systemctl show gitmops.timer -p ActiveState -p UnitFileState | tee -a ~/gitmops-move.txt
    systemctl disable --now gitmops.timer
    systemctl stop gitmops.service
+   STATE_DIR=/var/lib/gitmops REPO_DIR= STACK_ROOT=/srv/docker
    . /etc/gitmops/gitmops.conf
-   old_state=$(realpath "${STATE_DIR:=/var/lib/gitmops}")
+   old_state=$(realpath "$STATE_DIR")
    old_repo=$(realpath "${REPO_DIR:-$STATE_DIR/repo}")
-   old_stacks=$(realpath "${STACK_ROOT:-/srv/docker}")
+   old_stacks=$(realpath "$STACK_ROOT")
    finished=
    ```
 
@@ -73,8 +95,8 @@ or rename stacks in the stacks repository.
    ```
 
    Check the result. It must say `stays` for exactly the paths you do not want to move. If it
-   says `WRONG`, the copy in step 5 would fail or mix up files: choose other paths, next to each other or
-   with the others inside `STATE_DIR`:
+   says `WRONG`, the copy in step 5 would fail or mix up files: choose other paths, next to
+   each other or with the others inside `STATE_DIR`:
 
    ```sh
    new_state=$(realpath -m "$new_state")
@@ -262,7 +284,7 @@ check_gitmops -d "$new_state"
 - After the start, `last_ok` in `STATE_DIR/state/_repo.json` has the time of this run.
   That shows that the service and the host use the same files.
 - `gitmops status` shows every stack as `ok`. Orphans stay `orphan`: check yourself that
-  their containers run.
+  their containers run and are healthy.
 - No container still uses an old directory. A compose file with an absolute path keeps
   using it, whatever `STACK_ROOT` says. This lists the mounted directories of all
   containers, also of stopped ones:
@@ -340,8 +362,9 @@ pgrep -af '[/ ]gitmops( |$)'
 Only then create the missing directories again, empty:
 
 ```sh
+STATE_DIR=/var/lib/gitmops REPO_DIR= STACK_ROOT=/srv/docker
 . /etc/gitmops/gitmops.conf
-mkdir -p "${STATE_DIR:=/var/lib/gitmops}" "${REPO_DIR:-$STATE_DIR/repo}" "${STACK_ROOT:-/srv/docker}"
+mkdir -p "$STATE_DIR" "${REPO_DIR:-$STATE_DIR/repo}" "$STACK_ROOT"
 ```
 
 Then do all steps above. They also move what is still there. In step 9, always run
@@ -361,8 +384,8 @@ Then do all steps above. They also move what is still there. In step 9, always r
   that have the name of a stack in the repository (its directory name without dots), and
   rename one of the two. If step 6 still finds a state file, delete it. `gitmops run`
   deploys all stacks again. It refuses a stack that runs under another project name and
-  prints the command to stop it. Only if `STACK_ROOT` does not move, you can use
-  `gitmops adopt` instead, which takes over the running stacks without a restart. It
-  assumes that they already run what is in the repository now, and it skips stacks that
+  prints the command to stop it. Only if `STACK_ROOT` was not lost and does not move, you
+  can use `gitmops adopt` instead, which takes over the running stacks without a restart.
+  It assumes that they already run what is in the repository now, and it skips stacks that
   have no directory in `STACK_ROOT`, so read its output.
 - **`REPO_DIR` was gone:** `gitmops run` clones the repository again.

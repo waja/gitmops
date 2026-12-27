@@ -49,6 +49,7 @@ install -m 0600 "$src/etc/secrets.example" "$dest/etc/gitmops/"
 echo "If gitmops.conf has other paths than the defaults, the service cannot write there yet:"
 echo "replace the paths in /$paths first."
 echo "If one of them is below /tmp or /var/tmp, move it before gitmops runs again: docs/temporary-paths.md"
+echo "The same page helps if Compose files or DOCKER_HOST use host files there."
 echo "Then run 'systemctl daemon-reload', or systemd may keep using an older gitmops.service."
 
 echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"

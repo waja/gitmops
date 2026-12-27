@@ -78,6 +78,44 @@ copy() {
   [ "$new_stacks" = /srv/docker ]
 }
 
+@test "temporary paths: gitmops.conf is read with the defaults of gitmops" {
+  local text here="s|/etc/gitmops/gitmops.conf|$T/gitmops.conf|; s|/var/lib/gitmops|$T/lib|"
+  systemctl() { :; }
+  sudo() { "$@"; }
+  HOME="$T"
+  sed -i '/^\(STATE_DIR\|REPO_DIR\|STACK_ROOT\)=/d' "$T/gitmops.conf"
+  printf '%s\n' 'REPO_DIR="$STATE_DIR/checkout"' "STACK_ROOT='$T/stacks'" >>"$T/gitmops.conf"
+  for text in 'realpath -m "$STATE_DIR"' 'mkdir -p "$STATE_DIR"' 'old_state=$(realpath'; do
+    unset STATE_DIR REPO_DIR STACK_ROOT
+    run_block "$text" "$here" >"$T/out"
+  done
+  [ -d "$T/lib/checkout" ]
+  [ "$old_state" = "$T/lib" ]
+  [ "$old_repo" = "$T/lib/checkout" ]
+  [ "$old_stacks" = "$T/stacks" ]
+  unset STATE_DIR REPO_DIR STACK_ROOT
+  run_block 'realpath -m "$STATE_DIR"' "$here" >"$T/out"
+  [ "$(cat "$T/out")" = "$T/lib
+$T/lib/checkout
+$T/stacks" ]
+}
+
+@test "temporary paths: other files below /tmp are found without showing them" {
+  local stacks="$T/root"
+  sudo() { "$@"; }
+  mkdir -p "$stacks"/{clean,env,password}/container.conf
+  echo 'env_file: /srv/app.env' >"$stacks/clean/container.conf/docker-compose.yml"
+  echo 'env_file: /var/tmp/app.env' >"$stacks/env/container.conf/docker-compose.yml"
+  echo 'PASSWORD=x/tmp/y' >"$stacks/password/secrets.env"
+  printf '%s\n' "STACK_ROOT='$stacks'" 'DOCKER_HOST=unix:///tmp/docker.sock' >"$T/conf"
+  # grep reports the paths that do not exist here with its status.
+  run_block 'grep -rlsF /tmp/' "s|/etc/gitmops/gitmops.conf|$T/conf|" >"$T/out" || true
+  cat "$T/out"
+  [ "$(cat "$T/out")" = "$stacks/env/container.conf/docker-compose.yml
+$stacks/password/secrets.env
+$T/conf" ]
+}
+
 @test "temporary paths: every combination of moved paths keeps the data and the state" {
   local where state repo stacks new_s new_r new_t before
   for where in inside outside; do
@@ -341,7 +379,7 @@ copy() {
     setup
     old_host outside
     rm -r "${!gone:?}"
-    run_block 'mkdir -p "${STATE_DIR:=' "s|/etc/gitmops/gitmops.conf|$T/gitmops.conf|"
+    run_block 'mkdir -p "$STATE_DIR"' "s|/etc/gitmops/gitmops.conf|$T/gitmops.conf|"
     start_move "'$T/new/state'" '$new_state/repo' "'$T/new/stacks'"
     copy
     cat "$T/copy"
