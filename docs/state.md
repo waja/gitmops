@@ -162,6 +162,7 @@ state, nothing says whose a compose project is once its containers are taken dow
 | Field | Meaning |
 | --- | --- |
 | `commit` | the commit the compose projects were checked against |
+| `daemon` | the ID of the Docker daemon they run on |
 | `time` | when |
 | `stacks` | the stacks of this host in that commit |
 | `reserved` | compose projects that have no stack, named by the operator |
@@ -169,6 +170,9 @@ state, nothing says whose a compose project is once its containers are taken dow
 - While it exists, `run` and `adopt` do not fetch. They use the clone as it is and stop if
   it is not on `commit`, so a stack that is added meanwhile cannot take over a name.
 - They check the projects again right before they deploy or adopt anything. If one belongs
-  to no stack or a stack has the name of another project, nothing is deployed or stopped.
+  to no stack, a stack has the name of another project or it is another Docker daemon,
+  nothing is deployed or stopped.
+- Another `gitmops pin` keeps everything in `reserved`. If it refuses the new commit, the
+  pin and the clone stay as they were.
 - It is removed when every stack is `ok` and every project in `reserved` has containers
   again. Until then `last_ok` stays, so monitoring notices a forgotten one.

@@ -370,7 +370,8 @@ mkdir -p "$STATE_DIR" "${REPO_DIR:-$STATE_DIR/repo}" "$STACK_ROOT"
 Only if `STATE_DIR` was gone: gitmops does not know any more which compose project belongs to
 which stack. As soon as you stop one, Docker does not know it either, and a stack that is
 added to the repository in the meantime could take over its name. So install the new version
-now, but do not start its service yet, and pin the commit before you stop anything:
+now, but do not start its service yet. Then set the `DOCKER_*` variables in this shell as
+described below the first commands of step 1, and pin the commit before you stop anything:
 
 ```sh
 gitmops pin
@@ -380,8 +381,8 @@ It stops nothing. If a project in `STACK_ROOT` has no stack in the repository, o
 the name of another project, it lists them and does not pin. Add the missing stack, rename
 one of the two, or name the projects that deliberately have no stack:
 `gitmops pin <project> <project>`. Only go on when it prints `pinned`. From then on,
-`gitmops run` uses exactly this commit, checks the projects again before it deploys, and
-stops without a change if something does not match.
+`gitmops run` uses exactly this commit and this Docker, checks the projects again before it
+deploys, and stops without a change if something does not match.
 
 Then do all steps above. They also move what is still there. In step 9, always run
 `gitmops run`, and mind these differences:
@@ -401,7 +402,8 @@ Then do all steps above. They also move what is still there. In step 9, always r
   - In step 9, start the projects without a stack by hand and then run `gitmops run` once
     more. It says `pin removed` when everything is back. Before that it does not fetch
     anything new. If a stack needs a fix in the repository, commit it and repeat
-    `gitmops pin` and `gitmops run`.
+    `gitmops pin` and `gitmops run`. The projects you named stay reserved. Only add a stack
+    for one of them after the pin is gone.
   - Only if `STACK_ROOT` was not lost and does not move, you can use `gitmops adopt` instead,
     which takes over the running stacks without a restart. It assumes that they already run
     what is in the pinned commit, and it skips stacks that have no directory in

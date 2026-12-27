@@ -13,6 +13,8 @@ shopt -s inherit_errexit
 
 CONFIG_FILE="/etc/gitmops/gitmops.conf"
 CONFIG_EXPLICIT=0
+# The commit repo_stacks reads. Only "pin" looks at another one before it is used.
+REPO_REV=HEAD
 # Stack names end up in paths and command lines, so keep them boring.
 STACK_NAME_RE='^[a-z0-9][a-z0-9._-]*$'
 
@@ -333,7 +335,7 @@ repo_stacks() {
   local p s listing
   local -a names=() first=()
   local -A present=()
-  listing=$(g ls-tree -d --name-only HEAD "hosts/$HOST_NAME/")
+  listing=$(g ls-tree -d --name-only "$REPO_REV" "hosts/$HOST_NAME/")
   while IFS= read -r p; do
     [[ -n $p ]] || continue
     s=${p##*/}
@@ -805,17 +807,22 @@ same_project() {
   done <<<"$listing"
 }
 
-# compose ARGS...: docker compose with a clean environment. A variable of the caller
-# would win over .env and secrets.env, even an empty one, and hide that a stack does
-# not set it. Only pass on what docker itself needs to find its plugins and daemon.
-# No child may keep the lock.
-compose() {
+# docker_clean ARGS...: docker with a clean environment. For compose, a variable of the
+# caller would win over .env and secrets.env, even an empty one, and hide that a stack
+# does not set it. Only pass on what docker itself needs to find its plugins and daemon,
+# also if gitmops.conf sets it without "export". The checks of the containers use it,
+# too: they must look at the same daemon as compose. No child may keep the lock.
+docker_clean() {
   local v
   local -a vars=()
   for v in PATH HOME DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_API_VERSION; do
     [[ -z ${!v+x} ]] || vars+=("$v=${!v}")
   done
-  env -i "${vars[@]}" docker compose "$@" 9>&-
+  env -i "${vars[@]}" docker "$@" 9>&-
+}
+
+compose() {
+  docker_clean compose "$@"
 }
 
 # compose_stack STACK ARGS...: docker compose for one stack. The project directory
@@ -857,9 +864,9 @@ foreign_project() {
   local name dir out line project wd
   name=$(project_name "$1")
   dir=$(realpath -m -- "$(stack_dir "$1")") || return 1
-  out=$(docker ps -a --filter label=com.docker.compose.project \
+  out=$(docker_clean ps -a --filter label=com.docker.compose.project \
     --format '{{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.project.working_dir"}}' \
-    </dev/null 2>/dev/null 9>&-) || return 1
+    </dev/null 2>/dev/null) || return 1
   # A project name has no spaces, a path may, even at its end.
   while IFS= read -r line; do
     project=${line%% *} wd=${line#* }
@@ -1060,12 +1067,28 @@ pin_list() {
 
 # Print "project directory" of every compose container on this host.
 compose_projects() {
-  docker ps -a --filter label=com.docker.compose.project \
+  docker_clean ps -a --filter label=com.docker.compose.project \
     --format '{{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.project.working_dir"}}' \
-    </dev/null 2>/dev/null 9>&- || {
+    </dev/null 2>/dev/null || {
       echo "gitmops: cannot list the containers on this host" >&2
       return 1
     }
+}
+
+# Print the ID of the docker daemon. It survives a restart and another socket path.
+daemon_id() {
+  local id
+  id=$(docker_clean info --format '{{.ID}}' </dev/null 2>/dev/null) || id=""
+  [[ -n $id ]] || die "cannot reach the docker daemon"
+  echo "$id"
+}
+
+# The projects were checked on one daemon. On another one they say nothing.
+same_daemon() {
+  local id
+  id=$(daemon_id)
+  [[ $id == "$(jq -r '.daemon // empty' "$(pin_file)")" ]] ||
+    die "this is not the docker daemon that was pinned, nothing changed; check DOCKER_HOST and DOCKER_CONTEXT"
 }
 
 # pin_conflicts [PROJECT...]: print what is not clear about the compose projects on
@@ -1093,7 +1116,7 @@ pin_conflicts() {
     fi
     [[ -z $out ]] || echo "stack $s: $out"
     project=$(project_name "$s")
-    [[ -z ${named[$project]:-} ]] || echo "stack $s: compose project $project belongs to something else that has no stack"
+    [[ -z ${named[$project]:-} ]] || echo "stack $s: compose project $project belongs to something else that has no stack; rename the stack, or take it out of the repo until the pin is gone"
   done <<<"$listing"
   out=$(compose_projects)
   while IFS= read -r line; do
@@ -1111,11 +1134,14 @@ pin_conflicts() {
 }
 
 # Instead of sync_repo while there is a pin: no fetch, and the clone must still be on
-# the pinned commit.
+# the pinned commit. If "pin" was killed before it moved the clone there, do it now.
 use_pin() {
   local commit head=""
   commit=$(jq -r '.commit // empty' "$(pin_file)") || die "cannot read $(pin_file)"
   if have_repo; then
+    if [[ -n $commit ]] && g merge-base --is-ancestor HEAD "$commit" 2>/dev/null; then
+      g merge --ff-only --quiet "$commit"
+    fi
     head=$(g rev-parse HEAD)
   fi
   [[ -n $commit && $head == "$commit" ]] ||
@@ -1129,6 +1155,7 @@ use_pin() {
 check_pin() {
   local out
   local -a reserved=()
+  same_daemon
   out=$(pin_list reserved)
   [[ -z $out ]] || mapfile -t reserved <<<"$out"
   out=$(pin_conflicts "${reserved[@]}")
@@ -1432,15 +1459,27 @@ cmd_adopt() {
   fi
 }
 
-# pin [PROJECT...]: see the pin section. Changes nothing but the clone and the pin.
+# pin [PROJECT...]: see the pin section. Changes nothing but the clone and the pin. If
+# there is a pin already, both stay as they are until the new commit has passed.
 cmd_pin() {
-  local s p out listing commit tmp
-  local -a reserved=("$@") stacks=()
-  local -A known=() in_repo=()
+  local s p out listing commit tmp daemon
+  local -a reserved=() stacks=()
+  local -A known=() in_repo=() named=()
   acquire_lock || die "another gitmops run is active"
   command -v docker >/dev/null 2>&1 || die "missing required tool: docker"
-  sync_repo || exit 1
-  commit=$(g rev-parse HEAD)
+  if pinned && have_repo; then
+    same_daemon
+    if ! out=$(g fetch --quiet origin "$BRANCH" 2>&1 &&
+      g merge-base --is-ancestor HEAD FETCH_HEAD 2>&1); then
+      die "fetch failed or the branch was rewritten, the pin stays as it was: $(one_line "$out")"
+    fi
+    commit=$(g rev-parse FETCH_HEAD)
+  else
+    sync_repo || exit 1
+    commit=$(g rev-parse HEAD)
+  fi
+  REPO_REV=$commit
+  daemon=$(daemon_id)
   listing=$(repo_stacks)
   [[ -z $listing ]] || mapfile -t stacks <<<"$listing"
   for s in "${stacks[@]}"; do
@@ -1450,8 +1489,15 @@ cmd_pin() {
   while IFS=' ' read -r p _; do
     [[ -z $p ]] || known[$p]=1
   done <<<"$out"
+  for p in "$@"; do
+    [[ -n ${known[$p]:-} ]] || die "there is no compose project ${p@Q} on this host"
+    named[$p]=1
+    reserved+=("$p")
+  done
   if pinned; then
-    # Their containers may be down since: what the old pin knew must not get lost.
+    same_daemon
+    # What the old pin knew must not get lost. Their containers may be down since, or
+    # started again by hand: then docker alone would let a new stack take them over.
     out=$(pin_list stacks)
     while IFS= read -r s; do
       [[ -z $s || -n ${in_repo[$s]:-} ]] ||
@@ -1459,14 +1505,10 @@ cmd_pin() {
     done <<<"$out"
     out=$(pin_list reserved)
     while IFS= read -r p; do
-      [[ -n $p && -z ${known[$p]:-} ]] || continue
-      known[$p]=1
+      [[ -n $p && -z ${named[$p]:-} ]] || continue
       reserved+=("$p")
     done <<<"$out"
   fi
-  for p in "${reserved[@]}"; do
-    [[ -n ${known[$p]:-} ]] || die "there is no compose project ${p@Q} on this host"
-  done
   out=$(pin_conflicts "${reserved[@]}")
   if [[ -n $out ]]; then
     log "error: not pinned: $(one_line "$out")"
@@ -1474,10 +1516,13 @@ cmd_pin() {
     die "not pinned, nothing stopped; every project needs its stack, or name it: gitmops pin PROJECT"
   fi
   tmp=$(mktemp "$(pin_file).XXXXXX")
-  jq -n --arg commit "$commit" --arg time "$(now)" --arg stacks "$listing" \
-    '{commit: $commit, time: $time, stacks: ($stacks | split("\n")), reserved: $ARGS.positional}' \
+  jq -n --arg commit "$commit" --arg daemon "$daemon" --arg time "$(now)" --arg stacks "$listing" \
+    '{commit: $commit, daemon: $daemon, time: $time, stacks: ($stacks | split("\n")), reserved: $ARGS.positional}' \
     --args "${reserved[@]}" >"$tmp"
+  # The pin first: if this is cut short, use_pin moves the clone.
   state_commit "$tmp" "$(pin_file)"
+  g merge --ff-only --quiet "$commit"
+  repo_status_write ok
   log "pinned commit=${commit:0:7}"
   echo "pinned ${commit:0:7}"
   for s in "${stacks[@]}"; do

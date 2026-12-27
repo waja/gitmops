@@ -131,13 +131,99 @@ field() {
   run gm pin
   [ "$status" -eq 1 ]
   [[ $output == *"stack my.app: compose project myapp belongs to something else that has no stack"* ]]
+  # The old pin still works, and only with the old commit.
   [ "$(jq -r .commit "$STATE_DIR/pin.json")" = "$pinned" ]
-  # The clone has moved on, so the old pin does not deploy the new commit either.
-  : >"$DOCKER_LOG"
+  [ "$(head_of "$STATE_DIR/repo")" = "$pinned" ]
+  projects "app $STACK_ROOT/app" "myapp $STACK_ROOT/myapp"
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+  [ "$(grep -cE '^(my.app|myapp) ' "$DOCKER_LOG")" -eq 0 ]
+}
+
+@test "pin: a new pin keeps the reserved projects, also if they run again" {
+  lost_state
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
+  gm pin old
+  docker_script app up 1 0
   run gm run
   [ "$status" -eq 1 ]
-  [[ $output == *"is not on the pinned commit"* ]]
+  # old was started again by hand. A plain pin with a fix for app accepts it.
+  add_stack app v2
+  commit_push fix
+  gm pin
+  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '["old"]' ]
+  gm pin old
+  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '["old"]' ]
+  # A stack with its name and directory must not take it over.
+  pinned=$(head_of "$WORK")
+  add_stack old
+  commit_push takeover
+  for args in "pin" "pin old"; do
+    # shellcheck disable=SC2086
+    run gm $args
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ $output == *"stack old: compose project old belongs to something else that has no stack"* ]]
+  done
+  gm run
+  [ "$(field app commit)" = "$pinned" ]
+  [ "$(grep -c '^old ' "$DOCKER_LOG")" -eq 0 ]
+  [ ! -e "$STACK_ROOT/old/container.conf" ]
+}
+
+@test "pin: a new pin that was cut short or cannot fetch leaves a usable one" {
+  lost_state
+  gm pin
+  old=$(head_of "$WORK")
+  add_stack db
+  commit_push db
+  # Killed after the pin was written, before the clone moved.
+  gm pin
+  git -C "$STATE_DIR/repo" reset -q --hard "$old"
+  mv "$ORIGIN" "$ORIGIN.away"
+  run gm pin
+  [ "$status" -eq 1 ]
+  [[ $output == *"the pin stays as it was"* ]]
+  gm run
+  [ "$(field db commit)" = "$(head_of "$WORK")" ]
+  [ ! -e "$STATE_DIR/pin.json" ]
+}
+
+@test "pin: it only counts for the docker daemon it was made on" {
+  local cmd
+  lost_state
+  gm pin
+  echo daemon-2 >"$DOCKER_MOCK_DIR/-.info.out"
+  for cmd in run adopt pin; do
+    run gm "$cmd"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ $output == *"not the docker daemon that was pinned"* ]]
+  done
+  docker_script - info 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"cannot reach the docker daemon"* ]]
   nothing_deployed
+  [ ! -e "$STATE_DIR/state/app.json" ]
+}
+
+@test "pin: the checks use the docker settings of gitmops.conf like compose" {
+  lost_state
+  echo "DOCKER_HOST=unix:///conf.sock" >>"$T/gitmops.conf"
+  # shellcheck disable=SC2016
+  printf '#!/usr/bin/env bash\necho "$2 ${DOCKER_HOST-unset}" >>"%s"\n' "$T/seen" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  (
+    unset DOCKER_HOST
+    gm pin
+    gm run
+  )
+  cat "$T/seen"
+  grep -q '^info ' "$T/seen"
+  grep -q '^ps ' "$T/seen"
+  grep -q '^up ' "$T/seen"
+  [ "$(grep -vc ' unix:///conf.sock$' "$T/seen")" -eq 0 ]
 }
 
 @test "pin: once a project without a stack runs again, docker protects its name" {
