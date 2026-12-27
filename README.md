@@ -15,7 +15,7 @@ Pre-alpha, not ready for production.
 
 Works today: `gitmops run` (fast-forward-only fetch, then for each changed or new
 stack: sync the files, `config`, `pull`, `down`, `up --wait`), `dry-run`,
-`status` and `adopt`.
+`status`, `adopt` and `pin` (only for a [recovery](docs/temporary-paths.md)).
 
 Also there: the Icinga plugin `check_gitmops` (see [docs/icinga.md](docs/icinga.md)).
 

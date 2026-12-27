@@ -14,6 +14,7 @@ STATE_DIR/               0711  others may pass through, not list
   inflight/              0700  markers of file syncs that are not confirmed
   tmp.*                  0700  exports of a running or killed file sync
   gitmops.lock           0600  run lock
+  pin.json               0644  only during a recovery, see below
 ```
 
 The state files hold no secrets (stack name, status, tree and commit hashes,
@@ -151,3 +152,23 @@ the attempt has ended:
 
 `gitmops run` removes `tmp.*` directories left by killed syncs once it holds the
 run lock.
+
+## `pin.json`
+
+Written by `gitmops pin` after `STATE_DIR` was lost
+([when to use it](temporary-paths.md#if-the-old-files-are-already-gone)). Without the
+state, nothing says whose a compose project is once its containers are taken down.
+
+| Field | Meaning |
+| --- | --- |
+| `commit` | the commit the compose projects were checked against |
+| `time` | when |
+| `stacks` | the stacks of this host in that commit |
+| `reserved` | compose projects that have no stack, named by the operator |
+
+- While it exists, `run` and `adopt` do not fetch. They use the clone as it is and stop if
+  it is not on `commit`, so a stack that is added meanwhile cannot take over a name.
+- They check the projects again right before they deploy or adopt anything. If one belongs
+  to no stack or a stack has the name of another project, nothing is deployed or stopped.
+- It is removed when every stack is `ok` and every project in `reserved` has containers
+  again. Until then `last_ok` stays, so monitoring notices a forgotten one.

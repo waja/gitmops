@@ -60,7 +60,7 @@ inside a container are not affected, because Docker handles those itself.
 Do this before you update to a version with these restrictions, or at least before the
 service runs again. You can move one, two or all three paths, to the default ones or to
 others. Do not run `gitmops` by hand unless a step says so. Until you are done, do not remove
-or rename stacks in the stacks repository. If the old directories are still there, run
+or rename stacks in the stacks repository. If none of the old directories is lost, run
 `gitmops run` once before step 1: then gitmops already knows what was removed before.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
@@ -367,6 +367,22 @@ STATE_DIR=/var/lib/gitmops REPO_DIR= STACK_ROOT=/srv/docker
 mkdir -p "$STATE_DIR" "${REPO_DIR:-$STATE_DIR/repo}" "$STACK_ROOT"
 ```
 
+Only if `STATE_DIR` was gone: gitmops does not know any more which compose project belongs to
+which stack. As soon as you stop one, Docker does not know it either, and a stack that is
+added to the repository in the meantime could take over its name. So install the new version
+now, but do not start its service yet, and pin the commit before you stop anything:
+
+```sh
+gitmops pin
+```
+
+It stops nothing. If a project in `STACK_ROOT` has no stack in the repository, or a stack has
+the name of another project, it lists them and does not pin. Add the missing stack, rename
+one of the two, or name the projects that deliberately have no stack:
+`gitmops pin <project> <project>`. Only go on when it prints `pinned`. From then on,
+`gitmops run` uses exactly this commit, checks the projects again before it deploys, and
+stops without a change if something does not match.
+
 Then do all steps above. They also move what is still there. In step 9, always run
 `gitmops run`, and mind these differences:
 
@@ -379,13 +395,15 @@ Then do all steps above. They also move what is still there. In step 9, always r
   - After step 5, restore `data/` and `secrets.env` of every stack from your backup to the
     new `STACK_ROOT`. An orphan is not in the repository any more, so restore its
     `container.conf/`, too.
-- **`STATE_DIR` was gone:** gitmops does not know any more which project belongs to which
-  stack. So before you stop anything in step 4, look for projects from other directories
-  that have the name of a stack in the repository (its directory name without dots), and
-  rename one of the two. If step 6 still finds a state file, delete it. `gitmops run`
-  deploys all stacks again. It refuses a stack that runs under another project name and
-  prints the command to stop it. Only if `STACK_ROOT` was not lost and does not move, you
-  can use `gitmops adopt` instead, which takes over the running stacks without a restart.
-  It assumes that they already run what is in the repository now, and it skips stacks that
-  have no directory in `STACK_ROOT`, so read its output.
+- **`STATE_DIR` was gone:**
+  - In step 4, only stop the projects that `gitmops pin` printed. Leave any other alone.
+  - If step 6 still finds a state file, delete it. `gitmops run` deploys all stacks again.
+  - In step 9, start the projects without a stack by hand and then run `gitmops run` once
+    more. It says `pin removed` when everything is back. Before that it does not fetch
+    anything new. If a stack needs a fix in the repository, commit it and repeat
+    `gitmops pin` and `gitmops run`.
+  - Only if `STACK_ROOT` was not lost and does not move, you can use `gitmops adopt` instead,
+    which takes over the running stacks without a restart. It assumes that they already run
+    what is in the pinned commit, and it skips stacks that have no directory in
+    `STACK_ROOT`, so read its output.
 - **`REPO_DIR` was gone:** `gitmops run` clones the repository again.

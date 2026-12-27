@@ -27,6 +27,10 @@ Commands:
   status     show repo state and per-stack state
   dry-run    show what "run" would do, using the local clone; changes nothing
   adopt      record the current repo state as deployed, restart nothing
+  pin [PROJECT...]
+             after STATE_DIR was lost: check that every compose project has its
+             stack, and keep "run" on this commit until all are deployed.
+             PROJECT names one that deliberately has no stack. Restarts nothing
 
 Options:
   -c, --config FILE   config file (default: /etc/gitmops/gitmops.conf)
@@ -1034,6 +1038,131 @@ deploy_stack() {
   log "stack=$stack status=ok commit=${commit:0:7} tree=${tree:0:7}"
 }
 
+# ---- pin -------------------------------------------------------------------
+
+# Without its state gitmops does not know whose a project name is, and once the
+# containers are taken down for the recovery, docker does not either. A stack that
+# is added in between could take over the name. So "pin" checks the running projects
+# first and records the commit they were checked against, and "run" and "adopt" use
+# exactly this commit until every stack has a state again.
+pin_file() {
+  echo "$STATE_DIR/pin.json"
+}
+
+pinned() {
+  [[ -e $(pin_file) || -L $(pin_file) ]]
+}
+
+# Print a list of the pin (stacks or reserved), one entry per line.
+pin_list() {
+  jq -r --arg k "$1" '.[$k][]' "$(pin_file)"
+}
+
+# Print "project directory" of every compose container on this host.
+compose_projects() {
+  docker ps -a --filter label=com.docker.compose.project \
+    --format '{{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.project.working_dir"}}' \
+    </dev/null 2>/dev/null 9>&- || {
+      echo "gitmops: cannot list the containers on this host" >&2
+      return 1
+    }
+}
+
+# pin_conflicts [PROJECT...]: print what is not clear about the compose projects on
+# this host, nothing if every one in STACK_ROOT belongs to a stack in the repo or is
+# one of the given, and no stack has the name of another project. Call it plainly,
+# not from "if" or "||": a failure in it must end gitmops.
+pin_conflicts() {
+  local s out line project wd root dir listing
+  local -A named=() ours=() seen=()
+  for s in "$@"; do
+    named[$s]=1
+  done
+  root=$(realpath -m -- "$STACK_ROOT")
+  listing=$(repo_stacks)
+  while IFS= read -r s; do
+    [[ -n $s ]] || continue
+    dir=$(realpath -m -- "$(stack_dir "$s")")
+    ours["$dir"]=1
+    ours["$dir/container.conf"]=1
+    out=$(same_project "$s")
+    [[ -z $out ]] || echo "stack $s: stack $out has the same compose project name, rename one of them"
+    if ! out=$(foreign_project "$s"); then
+      echo "gitmops: cannot list the containers on this host" >&2
+      return 1
+    fi
+    [[ -z $out ]] || echo "stack $s: $out"
+    project=$(project_name "$s")
+    [[ -z ${named[$project]:-} ]] || echo "stack $s: compose project $project belongs to something else that has no stack"
+  done <<<"$listing"
+  out=$(compose_projects)
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    project=${line%% *} wd=${line#* }
+    [[ -z ${named[$project]:-} && -z ${seen[$line]:-} ]] || continue
+    seen[$line]=1
+    if [[ -n $wd ]]; then
+      wd=$(realpath -m -- "$wd")
+      [[ $wd == "$root" || $wd == "$root"/* ]] || continue
+      [[ -z ${ours[$wd]:-} ]] || continue
+    fi
+    echo "compose project $project (${wd:-no recorded directory}) belongs to no stack in the repo"
+  done <<<"$out"
+}
+
+# Instead of sync_repo while there is a pin: no fetch, and the clone must still be on
+# the pinned commit.
+use_pin() {
+  local commit head=""
+  commit=$(jq -r '.commit // empty' "$(pin_file)") || die "cannot read $(pin_file)"
+  if have_repo; then
+    head=$(g rev-parse HEAD)
+  fi
+  [[ -n $commit && $head == "$commit" ]] ||
+    die "the clone in $REPO_DIR is not on the pinned commit ${commit:0:7}, nothing changed; run 'gitmops pin' again"
+  repo_status_write ok
+  log "using the pinned commit=${commit:0:7}, nothing fetched"
+}
+
+# Again right before anything is deployed or adopted: projects may have been started
+# since "pin".
+check_pin() {
+  local out
+  local -a reserved=()
+  out=$(pin_list reserved)
+  [[ -z $out ]] || mapfile -t reserved <<<"$out"
+  out=$(pin_conflicts "${reserved[@]}")
+  [[ -z $out ]] || {
+    log "error: pinned, nothing deployed: $(one_line "$out")"
+    printf '%s\n' "$out" >&2
+    die "the compose projects do not match the pinned commit, nothing deployed or stopped"
+  }
+}
+
+# The next run may fetch again once nothing can take over a name any more: every stack
+# has its state, and a project without a stack, which has none, its containers.
+lift_pin() {
+  local out s p
+  local -A running=()
+  out=$(pin_list stacks)
+  while IFS= read -r s; do
+    [[ -z $s || $(state_get "$s" status) == ok ]] ||
+      die "still pinned: stack $s is not deployed; if the repo needs a fix, commit it and run 'gitmops pin' again, then 'gitmops run'"
+  done <<<"$out"
+  out=$(compose_projects)
+  while IFS=' ' read -r p _; do
+    [[ -z $p ]] || running[$p]=1
+  done <<<"$out"
+  out=$(pin_list reserved)
+  while IFS= read -r p; do
+    [[ -z $p || -n ${running[$p]:-} ]] ||
+      die "still pinned: compose project $p has no containers; start it and run gitmops again, or remove $(pin_file) if you do not need it any more"
+  done <<<"$out"
+  rm -f -- "$(pin_file)"
+  log "pin removed, the next run fetches again"
+  echo "gitmops: pin removed, the next run fetches again"
+}
+
 # ---- plan ------------------------------------------------------------------
 
 # Print "stack<TAB>action": new, changed, unchanged, failed (this very tree
@@ -1121,7 +1250,12 @@ cmd_run() {
   local -a todo=()
   acquire_lock || exit 0
   clean_leftovers
-  sync_repo || exit 1
+  if pinned; then
+    use_pin
+    check_pin
+  else
+    sync_repo || exit 1
+  fi
   lines=$(plan)
   while IFS=$'\t' read -r s act; do
     [[ -n $s ]] || continue
@@ -1188,11 +1322,16 @@ cmd_run() {
   done <<<"$lines"
   if ((${#todo[@]} > 0)); then
     check_deploy_tools
+    ! pinned || check_pin
     for s in "${todo[@]}"; do
       deploy_stack "$s"
     done
   fi
+  if ((failures > 0)) && pinned; then
+    echo "gitmops: still pinned; if the repo needs a fix, commit it and run 'gitmops pin' again" >&2
+  fi
   ((failures == 0)) || die "$failures stack(s) could not be deployed or have a wrong link"
+  ! pinned || lift_pin
   run_completed
 }
 
@@ -1225,6 +1364,7 @@ cmd_status() {
   repo_st=$(state_get _repo status)
   head=$(state_get _repo head)
   echo "repo: ${repo_st:-unknown} ${head:+(head ${head:0:7})}"
+  ! pinned || echo "pinned: no new commits until every stack is deployed ($(pin_file))"
   printf '%-20s %-12s %-10s %s\n' STACK STATE PLAN SINCE
   if have_repo; then
     lines=$(plan)
@@ -1248,7 +1388,12 @@ cmd_status() {
 cmd_adopt() {
   local s tree commit listing st skipped=0
   acquire_lock || die "another gitmops run is active"
-  sync_repo || exit 1
+  if pinned; then
+    use_pin
+    check_pin
+  else
+    sync_repo || exit 1
+  fi
   commit=$(g rev-parse HEAD)
   listing=$(repo_stacks)
   while IFS= read -r s; do
@@ -1282,8 +1427,65 @@ cmd_adopt() {
   # A stack left out for safety still has a problem, so last_ok stays. One that is
   # not on the host yet has none, "run" installs it.
   if ((skipped == 0)); then
+    ! pinned || lift_pin
     run_completed
   fi
+}
+
+# pin [PROJECT...]: see the pin section. Changes nothing but the clone and the pin.
+cmd_pin() {
+  local s p out listing commit tmp
+  local -a reserved=("$@") stacks=()
+  local -A known=() in_repo=()
+  acquire_lock || die "another gitmops run is active"
+  command -v docker >/dev/null 2>&1 || die "missing required tool: docker"
+  sync_repo || exit 1
+  commit=$(g rev-parse HEAD)
+  listing=$(repo_stacks)
+  [[ -z $listing ]] || mapfile -t stacks <<<"$listing"
+  for s in "${stacks[@]}"; do
+    in_repo[$s]=1
+  done
+  out=$(compose_projects)
+  while IFS=' ' read -r p _; do
+    [[ -z $p ]] || known[$p]=1
+  done <<<"$out"
+  if pinned; then
+    # Their containers may be down since: what the old pin knew must not get lost.
+    out=$(pin_list stacks)
+    while IFS= read -r s; do
+      [[ -z $s || -n ${in_repo[$s]:-} ]] ||
+        die "stack $s was pinned and is not in the repo any more; add it again, or remove $(pin_file) if you do not need it any more"
+    done <<<"$out"
+    out=$(pin_list reserved)
+    while IFS= read -r p; do
+      [[ -n $p && -z ${known[$p]:-} ]] || continue
+      known[$p]=1
+      reserved+=("$p")
+    done <<<"$out"
+  fi
+  for p in "${reserved[@]}"; do
+    [[ -n ${known[$p]:-} ]] || die "there is no compose project ${p@Q} on this host"
+  done
+  out=$(pin_conflicts "${reserved[@]}")
+  if [[ -n $out ]]; then
+    log "error: not pinned: $(one_line "$out")"
+    printf '%s\n' "$out" >&2
+    die "not pinned, nothing stopped; every project needs its stack, or name it: gitmops pin PROJECT"
+  fi
+  tmp=$(mktemp "$(pin_file).XXXXXX")
+  jq -n --arg commit "$commit" --arg time "$(now)" --arg stacks "$listing" \
+    '{commit: $commit, time: $time, stacks: ($stacks | split("\n")), reserved: $ARGS.positional}' \
+    --args "${reserved[@]}" >"$tmp"
+  state_commit "$tmp" "$(pin_file)"
+  log "pinned commit=${commit:0:7}"
+  echo "pinned ${commit:0:7}"
+  for s in "${stacks[@]}"; do
+    echo "stack $s: compose project $(project_name "$s")"
+  done
+  for p in "${reserved[@]}"; do
+    echo "no stack: compose project $p"
+  done
 }
 
 main() {
@@ -1310,7 +1512,7 @@ main() {
   done
   local cmd=${1:-run}
   case $cmd in
-    run | status | dry-run | adopt) ;;
+    run | status | dry-run | adopt | pin) ;;
     *)
       usage >&2
       exit 2
@@ -1323,6 +1525,7 @@ main() {
     status) cmd_status ;;
     dry-run) cmd_dry_run ;;
     adopt) cmd_adopt ;;
+    pin) cmd_pin "${@:2}" ;;
   esac
 }
 
