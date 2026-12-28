@@ -392,6 +392,36 @@ CASES
   [ ! -e "$STATE_DIR/pin.json" ]
 }
 
+@test "pin: getting a lost clone back can be cut short" {
+  local pinned
+  only_old_is_missing
+  pinned=$(jq -r .commit "$STATE_DIR/pin.json")
+  add_stack late
+  commit_push later
+  rm -rf "$STATE_DIR/repo"
+  # Like a kill between the clone and the way back to the pinned commit.
+  mkdir "$T/bin"
+  cat >"$T/bin/git" <<EOF
+#!/bin/bash
+if [[ " \$* " == *" reset --hard "* ]]; then
+  kill -9 "\$PPID"
+  exit 1
+fi
+exec $(command -v git) "\$@"
+EOF
+  chmod +x "$T/bin/git"
+  PATH=$T/bin:$PATH run gm run
+  [ "$status" -ne 0 ]
+  [ "$(git -C "$STATE_DIR/repo" rev-parse HEAD)" != "$pinned" ]
+  held "it has no containers"
+  [ "$(git -C "$STATE_DIR/repo" rev-parse HEAD)" = "$pinned" ]
+  # Only its own clone is moved back, not one that somebody moved later.
+  git -C "$STATE_DIR/repo" pull -q
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"is not on the pinned commit"* ]]
+}
+
 @test "pin: a reserved project directly in STACK_ROOT moves with it" {
   lost_state
   projects "app $STACK_ROOT/app" "old $STACK_ROOT"
@@ -447,15 +477,23 @@ CASES
   cp "$STATE_DIR/pin.json" "$T/pin.json"
   # It ended cleanly, but it is no job.
   containers "old running none 0 no" "old/db exited none 0 no" "old/job exited none 0 no"
-  held "service db ran before and does not run now"
+  held "service db ran before and does not run now, or with fewer containers"
   containers "old running none 0 no"
-  held "service db ran before and does not run now"
+  held "service db ran before and does not run now, or with fewer containers"
+  # One of two containers is not enough either.
+  containers "old running none 0 no" "old/db running none 0 no" "old/db running none 0 no"
+  gm pin old
+  [ "$(jq -c .reserved.old.running "$STATE_DIR/pin.json")" = '["db","db","web"]' ]
+  cp "$STATE_DIR/pin.json" "$T/pin.json"
+  containers "old running none 0 no" "old/db running none 0 no" "old/db exited none 0 no"
+  held "service db ran before and does not run now, or with fewer containers"
   # A plain new pin does not forget it, naming the project does.
   gm pin
   [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = "$(jq -c .reserved "$T/pin.json")" ]
   run gm run
   [ "$status" -eq 1 ]
-  containers "old running none 0 no" "old/db running none 0 no"
+  gm pin old
+  [ "$(jq -c .reserved.old.running "$STATE_DIR/pin.json")" = '["db","web"]' ]
   gm run
   [ ! -e "$STATE_DIR/pin.json" ]
 }

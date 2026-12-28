@@ -307,13 +307,14 @@ one_line() {
   redact <<<"$1" | tr '\n' ' ' | cut -c1-300
 }
 
-# Clone or fast-forward the local repo. Never merges, never touches stacks.
+# sync_repo [OPTION...]: clone, with these options, or fast-forward the local repo.
+# Never merges, never touches stacks.
 sync_repo() {
   local err
   mkdir -p "$STATE_DIR"
   if ! have_repo; then
     [[ -n $REPO_URL ]] || die "REPO_URL is not set"
-    if ! err=$(umask 077 && git clone --quiet --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>&1 9>&-); then
+    if ! err=$(umask 077 && git clone --quiet "$@" --branch "$BRANCH" "$REPO_URL" "$REPO_DIR" 2>&1 9>&-); then
       repo_status_write fetch_failed
       log "error: clone failed, status=fetch_failed: $(one_line "$err")"
       echo "gitmops: clone of $(redact <<<"$REPO_URL") failed: $(one_line "$err")" >&2
@@ -1149,15 +1150,24 @@ pin_conflicts() {
 }
 
 # If the clone was lost while there is a pin, get it again, on the pinned commit. If
-# that is not in there any more, the callers find out.
+# that is not in there any more, the callers find out. The clone carries a mark until it
+# is on that commit, so the next call goes on if this one is cut short.
 restore_clone() {
   local commit
-  ! have_repo || return 0
-  sync_repo || exit 1
+  if ! have_repo; then
+    sync_repo --config gitmops.restore=true || exit 1
+  elif [[ $(g config --get gitmops.restore || true) == true ]]; then
+    # The clone itself may be incomplete.
+    sync_repo || exit 1
+  else
+    return 0
+  fi
   commit=$(jq -r '.commit // empty' "$(pin_file)")
   if [[ -n $commit ]] && g merge-base --is-ancestor "$commit" HEAD 2>/dev/null; then
     g reset --hard --quiet "$commit"
+    repo_status_write ok
   fi
+  g config --unset gitmops.restore
 }
 
 # Instead of sync_repo while there is a pin: no fetch, and the clone must still be on
@@ -1216,7 +1226,7 @@ place_dir() {
   realpath -m -- "$dir"
 }
 
-# Print the services of a project that run, one per line.
+# Print the service of every running container of a project, one per line.
 running_services() {
   docker_clean ps --filter "label=com.docker.compose.project=$1" \
     --format '{{.Label "com.docker.compose.service"}}' </dev/null 2>/dev/null ||
@@ -1227,13 +1237,13 @@ running_services() {
 # it is. That it has containers says little: they may be stopped, crashed or half
 # started, or somebody else uses the name. All must belong to the directory from the
 # time of the pin and run, healthy if they have a healthcheck, and every service that
-# ran at the pin must be among them. Only another one that has done its work and is not
-# meant to restart may have ended. Call it plainly, not from "if" or "||": a failure in
+# ran at the pin must be among them, with as many containers. Only another one that has
+# done its work and is not meant to restart may have ended. Call it plainly, not from "if" or "||": a failure in
 # it must end gitmops.
 not_restored() {
   local out line state health code policy id service wd places s
   local -a ids=()
-  local -A up=() dirs=()
+  local -A up=() need=() dirs=()
   out=$(docker_clean ps -aq --filter "label=com.docker.compose.project=$1" </dev/null 2>/dev/null) ||
     die "still pinned: cannot list the containers on this host"
   if [[ -z $out ]]; then
@@ -1260,7 +1270,7 @@ not_restored() {
       return 0
     fi
     if [[ $state == running && ($health == none || $health == healthy) ]]; then
-      up[$service]=1
+      up[$service]=$((${up[$service]:-0} + 1))
     elif [[ $state != exited || $code != 0 || $policy != no ]]; then
       [[ $state != running ]] || state="running, but $health"
       [[ $state != exited ]] || state="stopped (exit code $code)"
@@ -1274,8 +1284,10 @@ not_restored() {
   fi
   out=$(jq -r --arg p "$1" '.reserved[$p].running[]' "$(pin_file)")
   while IFS= read -r s; do
-    if [[ -n $s && -z ${up[$s]:-} ]]; then
-      echo "service $s ran before and does not run now"
+    [[ -n $s ]] || continue
+    need[$s]=$((${need[$s]:-0} + 1))
+    if ((${up[$s]:-0} < need[$s])); then
+      echo "service $s ran before and does not run now, or with fewer containers"
       return 0
     fi
   done <<<"$out"
@@ -1632,7 +1644,7 @@ cmd_pin() {
   done <<<"$projects"
   for p in "$@"; do
     out=$(running_services "$p")
-    places=$(jq -c --arg p "$p" --arg out "$out" '.[$p].running = ($out | split("\n") | unique)' <<<"$places")
+    places=$(jq -c --arg p "$p" --arg out "$out" '.[$p].running = ($out | split("\n") | sort)' <<<"$places")
   done
   out=$(pin_conflicts "$places")
   if [[ -n $out ]]; then

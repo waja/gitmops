@@ -165,7 +165,7 @@ state, nothing says whose a compose project is once its containers are taken dow
 | `daemon` | the ID of the Docker daemon they run on |
 | `time` | when |
 | `stacks` | the stacks of this host in that commit |
-| `reserved` | compose projects that have no stack, named by the operator: `dirs` where they were (`./` is `STACK_ROOT`), `running` the services that ran |
+| `reserved` | compose projects that have no stack, named by the operator: `dirs` where they were (`./` is `STACK_ROOT`), `running` the service of each container that ran |
 
 - While it exists, `run` and `adopt` do not fetch and only use `commit`, so a stack that
   is added meanwhile cannot take over a name. If the clone is somewhere else, they stop,
@@ -183,9 +183,10 @@ state, nothing says whose a compose project is once its containers are taken dow
   stay as they were.
 - It is removed when every stack is `ok` and every project in `reserved` is back: all its
   containers belong to the recorded directory and run, and are healthy if they have a
-  healthcheck, and every service in `running` is among them. A container of another
-  service with `restart: "no"` may have ended with exit code 0. A stopped, crashed or
-  missing project keeps the pin, and so does another one with the same name.
+  healthcheck, and every service in `running` is among them, with at least as many
+  containers. A container of another service with `restart: "no"` may have ended with exit
+  code 0. A stopped, crashed or missing project keeps the pin, and so does another one
+  with the same name.
 - A gitmops version without `pin` ignores this file. Do not go back to one before the pin
   is gone.
 - Until then every `run` checks this again and ends with an error, and `last_ok` stays, so
