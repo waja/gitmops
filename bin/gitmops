@@ -30,8 +30,9 @@ Commands:
   dry-run    show what "run" would do, using the local clone; changes nothing
   adopt      record the current repo state as deployed, restart nothing
   pin [PROJECT...]
-             after STATE_DIR was lost: check that every compose project has its
-             stack, and keep "run" on this commit until all are deployed.
+             after STATE_DIR was lost: check that every compose project in
+             STACK_ROOT has its stack, and keep "run" on this commit until all
+             are deployed.
              PROJECT names one that deliberately has no stack. Restarts nothing
 
 Options:

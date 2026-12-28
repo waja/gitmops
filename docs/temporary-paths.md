@@ -59,8 +59,8 @@ inside a container are not affected, because Docker handles those itself.
 
 Do this before you update to a version with these restrictions, or at least before the
 service runs again. You can move one, two or all three paths, to the default ones or to
-others. Do not run `gitmops` by hand unless a step says so. Until you are done, do not remove
-or rename stacks in the stacks repository.
+others. Do not run `gitmops` by hand unless a step says so. Until you are done, do not add,
+remove or rename stacks in the stacks repository.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
    for a reboot, stop a run that may be active, and store the real old directories, without
@@ -420,7 +420,8 @@ mkdir -p "$STATE_DIR" "${REPO_DIR:-$STATE_DIR/repo}" "$STACK_ROOT"
 
 Only if `STATE_DIR` was gone: gitmops does not know any more which compose project belongs to
 which stack. As soon as you stop one, Docker does not know it either, and a stack that is
-added to the repository in the meantime could take over its name. So install the new version
+added to the repository in the meantime could take over its name. So do not add any stack
+until the pin is gone, except one that `gitmops pin` reports as missing. Install the new version
 now, but do not start its service yet. Then do the Docker check of step 1 in this shell. Only
 if it prints `SAME DOCKER`, pin the commit before you stop anything:
 

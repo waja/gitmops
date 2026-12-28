@@ -481,7 +481,7 @@ DOCKER_TLS_VERIFY=" ]
   grep -qx 'STOP: service reaches no Docker, shell reaches none,' "$T/check"
   # The service does not even start.
   systemctl() { [ "$1" != start ]; }
-  run_block 'service_docker=' "s|/run/|$T/run/|g" >"$T/check"
+  run_block 'service_docker=' "s|/etc/gitmops/gitmops.conf|$T/docker.conf|; s|/run/|$T/run/|g" >"$T/check"
   grep -q '^STOP: service reaches no Docker' "$T/check"
 }
 
