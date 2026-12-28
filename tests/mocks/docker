@@ -12,6 +12,9 @@
 # Each call consumes the first line; the last line stays and repeats. Without a
 # file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
 # "docker ps" (without compose) counts as stack "-", subcommand "ps": -.ps, -.ps.out.
+# "docker ps -aq --filter label=...=PROJECT" and "docker inspect" read
+# $DOCKER_MOCK_DIR/-.containers, one per line: project, state, health, exit code, name,
+# restart policy. Without this file every project in -.ps.out has one that runs.
 # "docker info" likewise; it prints -.info.out, or a fixed ID.
 # Anything else but "docker compose ..." fails with 99 so unexpected calls are loud, and
 # so does a script file with something other than 0-255 in it.
@@ -78,9 +81,9 @@ if [[ ${1:-} == compose ]]; then
 elif [[ ${1:-} == ps ]]; then
   stack=-
   sub="ps"
-elif [[ ${1:-} == info ]]; then
+elif [[ ${1:-} == info || ${1:-} == inspect ]]; then
   stack=-
-  sub=info
+  sub=$1
 fi
 
 echo "${stack:--} $all_args" >>"$DOCKER_LOG"
@@ -122,7 +125,21 @@ if [[ -f $script ]]; then
   fi
 fi
 
-if [[ $sub == ps && -f $DOCKER_MOCK_DIR/$stack.ps.out ]]; then
+containers() {
+  if [[ -f $DOCKER_MOCK_DIR/-.containers ]]; then
+    cat "$DOCKER_MOCK_DIR/-.containers"
+  elif [[ -f $DOCKER_MOCK_DIR/-.ps.out ]]; then
+    awk '{print $1, "running none 0 /" $1 "-web-1 unless-stopped"}' "$DOCKER_MOCK_DIR/-.ps.out"
+  fi
+}
+if [[ $stack == - && $sub == ps && ${2:-} == -aq ]]; then
+  # The line number is the ID.
+  containers | awk -v p="${4##*=}" '$1 == p {print NR}'
+elif [[ $stack == - && $sub == inspect && $code -eq 0 ]]; then
+  for id in "${@:6}"; do
+    containers | awk -v n="$id" 'NR == n {$1 = ""; print substr($0, 2)}'
+  done
+elif [[ $sub == ps && -f $DOCKER_MOCK_DIR/$stack.ps.out ]]; then
   cat "$DOCKER_MOCK_DIR/$stack.ps.out"
 fi
 if [[ $sub == info && $code -eq 0 ]]; then

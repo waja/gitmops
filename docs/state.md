@@ -167,12 +167,21 @@ state, nothing says whose a compose project is once its containers are taken dow
 | `stacks` | the stacks of this host in that commit |
 | `reserved` | compose projects that have no stack, named by the operator |
 
-- While it exists, `run` and `adopt` do not fetch. They use the clone as it is and stop if
-  it is not on `commit`, so a stack that is added meanwhile cannot take over a name.
+- While it exists, `run` and `adopt` do not fetch and only use `commit`, so a stack that is
+  added meanwhile cannot take over a name. If the clone is somewhere else, they stop, with
+  one exception: if `commit` is ahead of the clone, they move the clone forward to it, but
+  not further. This happens when `gitmops pin` was killed after it wrote the pin and before
+  it moved the clone. The new commit was already checked by then, so the recovery goes on
+  with it. Only the clone in `REPO_DIR` changes, as with a normal fast-forward. It changes
+  neither the pin nor when the pin is removed.
 - They check the projects again right before they deploy or adopt anything. If one belongs
   to no stack, a stack has the name of another project or it is another Docker daemon,
   nothing is deployed or stopped.
 - Another `gitmops pin` keeps everything in `reserved`. If it refuses the new commit, the
   pin and the clone stay as they were.
-- It is removed when every stack is `ok` and every project in `reserved` has containers
-  again. Until then `last_ok` stays, so monitoring notices a forgotten one.
+- It is removed when every stack is `ok` and every project in `reserved` is back: all its
+  containers run, and are healthy if they have a healthcheck. Next to a running one, a
+  container with `restart: "no"` may have ended with exit code 0. A stopped, crashed or
+  missing project keeps the pin.
+- Until then every `run` checks this again and ends with an error, and `last_ok` stays, so
+  monitoring notices a forgotten pin.

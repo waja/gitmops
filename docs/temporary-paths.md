@@ -400,8 +400,10 @@ Then do all steps above. They also move what is still there. In step 9, always r
   - In step 4, only stop the projects that `gitmops pin` printed. Leave any other alone.
   - If step 6 still finds a state file, delete it. `gitmops run` deploys all stacks again.
   - In step 9, start the projects without a stack by hand and then run `gitmops run` once
-    more. It says `pin removed` when everything is back. Before that it does not fetch
-    anything new. If a stack needs a fix in the repository, commit it and repeat
+    more. It says `pin removed` when everything is back: all containers of these projects
+    must run, a stopped one is not enough. Delete `STATE_DIR/pin.json` only if one of them
+    is meant to stay down and all else is back. While the pin exists, `gitmops run` does not
+    fetch anything new. If a stack needs a fix in the repository, commit it and repeat
     `gitmops pin` and `gitmops run`. The projects you named stay reserved. Only add a stack
     for one of them after the pin is gone.
   - Only if `STACK_ROOT` was not lost and does not move, you can use `gitmops adopt` instead,

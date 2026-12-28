@@ -1166,25 +1166,55 @@ check_pin() {
   }
 }
 
-# The next run may fetch again once nothing can take over a name any more: every stack
-# has its state, and a project without a stack, which has none, its containers.
+# not_restored PROJECT: print why a project without a stack is not back yet, nothing if
+# it is. That it has containers says little: they may be stopped, crashed or half
+# started. All must run, healthy if they have a healthcheck. Only one that has done its
+# work and is not meant to restart may have ended, next to one that runs. Call it
+# plainly, not from "if" or "||": a failure in it must end gitmops.
+not_restored() {
+  local out state health code name policy up=0
+  local -a ids=()
+  out=$(docker_clean ps -aq --filter "label=com.docker.compose.project=$1" </dev/null 2>/dev/null) ||
+    die "still pinned: cannot list the containers on this host"
+  if [[ -z $out ]]; then
+    echo "it has no containers"
+    return 0
+  fi
+  mapfile -t ids <<<"$out"
+  # The policy last, it may be empty.
+  out=$(docker_clean inspect --type container --format \
+    '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.ExitCode}} {{.Name}} {{.HostConfig.RestartPolicy.Name}}' \
+    "${ids[@]}" </dev/null 2>/dev/null) || die "still pinned: cannot inspect the containers of compose project $1"
+  while read -r state health code name policy; do
+    if [[ $state == running && ($health == none || $health == healthy) ]]; then
+      up=1
+    elif [[ $state != exited || $code != 0 || ${policy:-no} != no ]]; then
+      [[ $state != running ]] || state="running, but $health"
+      [[ $state != exited ]] || state="stopped (exit code $code)"
+      echo "container ${name#/} is $state"
+      return 0
+    fi
+  done <<<"$out"
+  ((up)) || echo "none of its containers is running"
+}
+
+# The next run may fetch again once the recovery is complete: every stack has its
+# state, and every project without a stack, which has none, runs again. This only reads
+# until the pin goes away at the very end, so it can be repeated at any time.
 lift_pin() {
   local out s p
-  local -A running=()
   out=$(pin_list stacks)
   while IFS= read -r s; do
     [[ -z $s || $(state_get "$s" status) == ok ]] ||
       die "still pinned: stack $s is not deployed; if the repo needs a fix, commit it and run 'gitmops pin' again, then 'gitmops run'"
   done <<<"$out"
-  out=$(compose_projects)
-  while IFS=' ' read -r p _; do
-    [[ -z $p ]] || running[$p]=1
-  done <<<"$out"
-  out=$(pin_list reserved)
+  s=$(pin_list reserved)
   while IFS= read -r p; do
-    [[ -z $p || -n ${running[$p]:-} ]] ||
-      die "still pinned: compose project $p has no containers; start it and run gitmops again, or remove $(pin_file) if you do not need it any more"
-  done <<<"$out"
+    [[ -n $p ]] || continue
+    out=$(not_restored "$p")
+    [[ -z $out ]] ||
+      die "still pinned: compose project $p is not back, $out; start it and run gitmops again, or remove $(pin_file) if you do not need it any more"
+  done <<<"$s"
   rm -f -- "$(pin_file)"
   log "pin removed, the next run fetches again"
   echo "gitmops: pin removed, the next run fetches again"

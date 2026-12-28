@@ -18,6 +18,38 @@ projects() {
   [ $# -eq 0 ] || printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/-.ps.out"
 }
 
+# containers LINE...: "project state health exit-code name restart-policy".
+containers() {
+  printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/-.containers"
+}
+
+# A recovery up to the last step: app is deployed, old was reserved and is not back. A
+# stack in the directory of old is in the repo, only the pin keeps it from being deployed.
+only_old_is_missing() {
+  lost_state
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
+  gm pin old
+  cp "$STATE_DIR/pin.json" "$T/pin.json"
+  projects
+  add_stack old
+  commit_push takeover
+}
+
+# held TEXT: "run" says why old is not back, the pin is the same, and nothing of the new
+# commit is fetched or deployed.
+held() {
+  run gm run </dev/null
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ $output == *"still pinned: compose project old is not back, $1"* ]]
+  cmp "$STATE_DIR/pin.json" "$T/pin.json"
+  [ "$(head_of "$STATE_DIR/repo")" = "$(jq -r .commit "$T/pin.json")" ]
+  [ "$(field app status)" = ok ]
+  [ -z "$(field _repo last_ok)" ]
+  [ "$(grep -c '^old ' "$DOCKER_LOG")" -eq 0 ]
+  [ ! -e "$STACK_ROOT/old" ]
+}
+
 # No stack was validated, stopped or started. "stdin" is only a check of compose itself.
 nothing_deployed() {
   [ "$(grep -v '^stdin ' "$DOCKER_LOG" | grep -cE ' (config|pull|down|up)( |$)')" -eq 0 ]
@@ -117,7 +149,7 @@ field() {
   run gm run
   echo "$output"
   [ "$status" -eq 1 ]
-  [[ $output == *"still pinned: compose project myapp has no containers"* ]]
+  [[ $output == *"still pinned: compose project myapp is not back, it has no containers"* ]]
   [ "$(head_of "$STATE_DIR/repo")" = "$pinned" ]
   [ "$(field app status)" = ok ]
   [ "$(grep -cE '^(my.app|myapp) ' "$DOCKER_LOG")" -eq 0 ]
@@ -242,6 +274,102 @@ field() {
   [ "$status" -eq 1 ]
   [[ $output == *"compose project myapp on this host belongs to $STACK_ROOT/myapp"* ]]
   [ "$(grep -cE '^my.app .* (down|up)( |$)' "$DOCKER_LOG")" -eq 0 ]
+}
+
+@test "pin: a reserved project that only has containers keeps the pin" {
+  local line why n=0
+  only_old_is_missing
+  held "it has no containers"
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
+  while IFS='|' read -r line why; do
+    echo "== $line"
+    containers "old $line"
+    held "$why"
+    n=$((n + 1))
+  done <<'CASES'
+exited none 0 /old-web-1 unless-stopped|container old-web-1 is stopped (exit code 0)
+exited none 137 /old-web-1 always|container old-web-1 is stopped (exit code 137)
+exited none 1 /old-job-1 no|container old-job-1 is stopped (exit code 1)
+exited none 0 /old-job-1 no|none of its containers is running
+exited none 0 /old-job-1|none of its containers is running
+created none 0 /old-web-1 no|container old-web-1 is created
+paused none 0 /old-web-1 always|container old-web-1 is paused
+restarting none 1 /old-web-1 always|container old-web-1 is restarting
+dead none 0 /old-web-1 no|container old-web-1 is dead
+running starting 0 /old-web-1 always|container old-web-1 is running, but starting
+running unhealthy 0 /old-web-1 always|container old-web-1 is running, but unhealthy
+CASES
+  [ "$n" -eq 11 ]
+  # One that runs does not make up for another, and another project does not count.
+  containers "old running none 0 /old-web-1 always" "old exited none 0 /old-db-1 always"
+  held "container old-db-1 is stopped (exit code 0)"
+  containers "app running none 0 /app-web-1 always" "older running none 0 /older-web-1 always"
+  held "it has no containers"
+}
+
+@test "pin: a reserved project that runs again lifts the pin, a finished job does not matter" {
+  only_old_is_missing
+  held "it has no containers"
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
+  containers "old exited none 0 /old-job-1 no" "old running healthy 0 /old-web-1 always" \
+    "old running none 0 /old-db-1 always"
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+  [ -n "$(field _repo last_ok)" ]
+  # This run did not deploy anything new yet.
+  [ "$(head_of "$STATE_DIR/repo")" = "$(jq -r .commit "$T/pin.json")" ]
+}
+
+@test "pin: a failed recovery can be repeated and does not lift the pin" {
+  only_old_is_missing
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
+  # The attempt to start it fails, is repeated, and is cut short by docker.
+  for _ in 1 2 3; do
+    containers "old restarting none 1 /old-web-1 always"
+    held "container old-web-1 is restarting"
+  done
+  containers "old running none 0 /old-web-1 always"
+  docker_script - inspect 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [[ $output == *"still pinned: cannot inspect the containers of compose project old"* ]]
+  cmp "$STATE_DIR/pin.json" "$T/pin.json"
+  [ -z "$(field _repo last_ok)" ]
+  # adopt does not get around it either.
+  docker_script - inspect 0
+  containers "old exited none 0 /old-web-1 always"
+  run gm adopt
+  [ "$status" -eq 1 ]
+  [[ $output == *"still pinned: compose project old is not back"* ]]
+  cmp "$STATE_DIR/pin.json" "$T/pin.json"
+  # app was deployed once, by the first run.
+  [ "$(grep -cE '^app .* up( |$)' "$DOCKER_LOG")" -eq 1 ]
+  containers "old running none 0 /old-web-1 always"
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+}
+
+@test "pin: the clone moves forward to the pinned commit, but not past it" {
+  lost_state
+  gm pin
+  old=$(head_of "$WORK")
+  add_stack db
+  commit_push db
+  gm pin
+  pinned=$(head_of "$WORK")
+  cp "$STATE_DIR/pin.json" "$T/pin.json"
+  add_stack late
+  commit_push late
+  # "pin" was killed before it moved the clone, but the newest commit is known.
+  git -C "$STATE_DIR/repo" fetch -q
+  git -C "$STATE_DIR/repo" reset -q --hard "$old"
+  docker_script db up 1 0
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(head_of "$STATE_DIR/repo")" = "$pinned" ]
+  cmp "$STATE_DIR/pin.json" "$T/pin.json"
+  [ "$(field app commit)" = "$pinned" ]
+  [ ! -e "$STACK_ROOT/late" ]
 }
 
 @test "pin: a commit between the check and the deployment is not deployed" {
