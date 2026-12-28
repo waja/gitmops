@@ -165,7 +165,7 @@ state, nothing says whose a compose project is once its containers are taken dow
 | `daemon` | the ID of the Docker daemon they run on |
 | `time` | when |
 | `stacks` | the stacks of this host in that commit |
-| `reserved` | compose projects that have no stack, named by the operator |
+| `reserved` | compose projects that have no stack, named by the operator, and their directories then (`./` is `STACK_ROOT`) |
 
 - While it exists, `run` and `adopt` do not fetch and only use `commit`, so a stack that is
   added meanwhile cannot take over a name. If the clone is somewhere else, they stop, with
@@ -177,11 +177,12 @@ state, nothing says whose a compose project is once its containers are taken dow
 - They check the projects again right before they deploy or adopt anything. If one belongs
   to no stack, a stack has the name of another project or it is another Docker daemon,
   nothing is deployed or stopped.
-- Another `gitmops pin` keeps everything in `reserved`. If it refuses the new commit, the
+- Another `gitmops pin` keeps everything in `reserved`. Only for a project that is named
+  again it records the current directory. If it refuses the new commit, the
   pin and the clone stay as they were.
 - It is removed when every stack is `ok` and every project in `reserved` is back: all its
-  containers run, and are healthy if they have a healthcheck. Next to a running one, a
+  containers belong to the recorded directory and run, and are healthy if they have a healthcheck. Next to a running one, a
   container with `restart: "no"` may have ended with exit code 0. A stopped, crashed or
-  missing project keeps the pin.
+  missing project keeps the pin, and so does another one with the same name.
 - Until then every `run` checks this again and ends with an error, and `last_ok` stays, so
   monitoring notices a forgotten pin.

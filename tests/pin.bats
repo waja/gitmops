@@ -18,7 +18,7 @@ projects() {
   [ $# -eq 0 ] || printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/-.ps.out"
 }
 
-# containers LINE...: "project state health exit-code name restart-policy".
+# containers LINE...: "project state health exit-code restart-policy [directory]".
 containers() {
   printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/-.containers"
 }
@@ -111,7 +111,7 @@ field() {
   [[ $output == *"there is no compose project 'typo' on this host"* ]]
   [ ! -e "$STATE_DIR/pin.json" ]
   gm pin old deep lost
-  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '["old","deep","lost"]' ]
+  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["./old"],"deep":["./tools/deep"],"lost":[""]}' ]
   nothing_deployed
 }
 
@@ -183,9 +183,9 @@ field() {
   add_stack app v2
   commit_push fix
   gm pin
-  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '["old"]' ]
+  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
   gm pin old
-  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '["old"]' ]
+  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
   # A stack with its name and directory must not take it over.
   pinned=$(head_of "$WORK")
   add_stack old
@@ -287,23 +287,22 @@ field() {
     held "$why"
     n=$((n + 1))
   done <<'CASES'
-exited none 0 /old-web-1 unless-stopped|container old-web-1 is stopped (exit code 0)
-exited none 137 /old-web-1 always|container old-web-1 is stopped (exit code 137)
-exited none 1 /old-job-1 no|container old-job-1 is stopped (exit code 1)
-exited none 0 /old-job-1 no|none of its containers is running
-exited none 0 /old-job-1|none of its containers is running
-created none 0 /old-web-1 no|container old-web-1 is created
-paused none 0 /old-web-1 always|container old-web-1 is paused
-restarting none 1 /old-web-1 always|container old-web-1 is restarting
-dead none 0 /old-web-1 no|container old-web-1 is dead
-running starting 0 /old-web-1 always|container old-web-1 is running, but starting
-running unhealthy 0 /old-web-1 always|container old-web-1 is running, but unhealthy
+exited none 0 unless-stopped|container c1 is stopped (exit code 0)
+exited none 137 always|container c1 is stopped (exit code 137)
+exited none 1 no|container c1 is stopped (exit code 1)
+exited none 0 no|none of its containers is running
+created none 0 no|container c1 is created
+paused none 0 always|container c1 is paused
+restarting none 1 always|container c1 is restarting
+dead none 0 no|container c1 is dead
+running starting 0 always|container c1 is running, but starting
+running unhealthy 0 always|container c1 is running, but unhealthy
 CASES
-  [ "$n" -eq 11 ]
+  [ "$n" -eq 10 ]
   # One that runs does not make up for another, and another project does not count.
-  containers "old running none 0 /old-web-1 always" "old exited none 0 /old-db-1 always"
-  held "container old-db-1 is stopped (exit code 0)"
-  containers "app running none 0 /app-web-1 always" "older running none 0 /older-web-1 always"
+  containers "old running none 0 always" "old exited none 0 always"
+  held "container c2 is stopped (exit code 0)"
+  containers "app running none 0 always" "older running none 0 always"
   held "it has no containers"
 }
 
@@ -311,8 +310,8 @@ CASES
   only_old_is_missing
   held "it has no containers"
   projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
-  containers "old exited none 0 /old-job-1 no" "old running healthy 0 /old-web-1 always" \
-    "old running none 0 /old-db-1 always"
+  containers "old exited none 0 no" "old running healthy 0 always" \
+    "old running none 0 always"
   gm run
   [ ! -e "$STATE_DIR/pin.json" ]
   [ -n "$(field _repo last_ok)" ]
@@ -320,15 +319,52 @@ CASES
   [ "$(head_of "$STATE_DIR/repo")" = "$(jq -r .commit "$T/pin.json")" ]
 }
 
+@test "pin: another project with the reserved name does not lift the pin" {
+  local dir
+  only_old_is_missing
+  for dir in /opt/old "$STACK_ROOT/new" "$STACK_ROOT/old2" "$STACK_ROOT/old/sub"; do
+    projects "app $STACK_ROOT/app" "old $dir"
+    held "container c2 belongs to "
+  done
+  projects "app $STACK_ROOT/app" "old "
+  held "container c2 belongs to no recorded directory, not to ./old"
+  # One of two is enough to keep it.
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
+  containers "old running none 0 always" "old running none 0 always /opt/old"
+  held "container c2 belongs to /opt/old, not to ./old"
+  # The operator says that it is right there. The stack with its name has to go first.
+  git -C "$WORK" rm -rq hosts/host01/old
+  commit_push without
+  rm "$DOCKER_MOCK_DIR/-.containers"
+  projects "app $STACK_ROOT/app" "old /opt/old"
+  gm pin
+  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
+  run gm run
+  [ "$status" -eq 1 ]
+  gm pin old
+  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["/opt/old"]}' ]
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+}
+
+@test "pin: a reserved project moves with STACK_ROOT" {
+  only_old_is_missing
+  mv "$STACK_ROOT" "$T/moved"
+  sed -i "s|^STACK_ROOT=.*|STACK_ROOT='$T/moved'|" "$T/gitmops.conf"
+  projects "app $T/moved/app" "old $T/moved/old"
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+}
+
 @test "pin: a failed recovery can be repeated and does not lift the pin" {
   only_old_is_missing
   projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
   # The attempt to start it fails, is repeated, and is cut short by docker.
   for _ in 1 2 3; do
-    containers "old restarting none 1 /old-web-1 always"
-    held "container old-web-1 is restarting"
+    containers "old restarting none 1 always"
+    held "container c1 is restarting"
   done
-  containers "old running none 0 /old-web-1 always"
+  containers "old running none 0 always"
   docker_script - inspect 1
   run gm run
   [ "$status" -eq 1 ]
@@ -337,14 +373,14 @@ CASES
   [ -z "$(field _repo last_ok)" ]
   # adopt does not get around it either.
   docker_script - inspect 0
-  containers "old exited none 0 /old-web-1 always"
+  containers "old exited none 0 always"
   run gm adopt
   [ "$status" -eq 1 ]
   [[ $output == *"still pinned: compose project old is not back"* ]]
   cmp "$STATE_DIR/pin.json" "$T/pin.json"
   # app was deployed once, by the first run.
   [ "$(grep -cE '^app .* up( |$)' "$DOCKER_LOG")" -eq 1 ]
-  containers "old running none 0 /old-web-1 always"
+  containers "old running none 0 always"
   gm run
   [ ! -e "$STATE_DIR/pin.json" ]
 }

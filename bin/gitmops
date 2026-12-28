@@ -1062,7 +1062,7 @@ pinned() {
 
 # Print a list of the pin (stacks or reserved), one entry per line.
 pin_list() {
-  jq -r --arg k "$1" '.[$k][]' "$(pin_file)"
+  jq -r --arg k "$1" '.[$k] | if type == "object" then keys_unsorted[] else .[] end' "$(pin_file)"
 }
 
 # Print "project directory" of every compose container on this host.
@@ -1166,13 +1166,25 @@ check_pin() {
   }
 }
 
+# Print where a project directory is: relative to STACK_ROOT if it is in there, because a
+# recovery may move STACK_ROOT. Nothing if docker has recorded none.
+project_place() {
+  local root dir
+  [[ -n $1 ]] || return 0
+  root=$(realpath -m -- "$STACK_ROOT")
+  dir=$(realpath -m -- "$1")
+  [[ $dir != "$root"/* ]] || dir=./${dir#"$root"/}
+  echo "$dir"
+}
+
 # not_restored PROJECT: print why a project without a stack is not back yet, nothing if
 # it is. That it has containers says little: they may be stopped, crashed or half
-# started. All must run, healthy if they have a healthcheck. Only one that has done its
-# work and is not meant to restart may have ended, next to one that runs. Call it
+# started, or somebody else uses the name. All must belong to the directory from the
+# time of the pin and run, healthy if they have a healthcheck. Only one that has done
+# its work and is not meant to restart may have ended, next to one that runs. Call it
 # plainly, not from "if" or "||": a failure in it must end gitmops.
 not_restored() {
-  local out state health code name policy up=0
+  local out line state health code policy id place places up=0
   local -a ids=()
   out=$(docker_clean ps -aq --filter "label=com.docker.compose.project=$1" </dev/null 2>/dev/null) ||
     die "still pinned: cannot list the containers on this host"
@@ -1181,17 +1193,25 @@ not_restored() {
     return 0
   fi
   mapfile -t ids <<<"$out"
-  # The policy last, it may be empty.
+  places=$(jq -c --arg p "$1" '.reserved[$p]' "$(pin_file)")
+  # The directory last, it may be empty or have spaces. No names: container_name can come
+  # from secrets.env.
   out=$(docker_clean inspect --type container --format \
-    '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.ExitCode}} {{.Name}} {{.HostConfig.RestartPolicy.Name}}' \
+    '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.ExitCode}} {{or .HostConfig.RestartPolicy.Name "no"}} {{.ID}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' \
     "${ids[@]}" </dev/null 2>/dev/null) || die "still pinned: cannot inspect the containers of compose project $1"
-  while read -r state health code name policy; do
+  while IFS= read -r line; do
+    read -r state health code policy id _ <<<"$line"
+    place=$(project_place "${line#"$state $health $code $policy $id "}")
+    if ! jq -e --arg place "$place" 'index($place) != null' <<<"$places" >/dev/null; then
+      echo "container ${id:0:12} belongs to ${place:-no recorded directory}, not to $(jq -r 'join(", ")' <<<"$places"); if that is right, run 'gitmops pin $1'"
+      return 0
+    fi
     if [[ $state == running && ($health == none || $health == healthy) ]]; then
       up=1
-    elif [[ $state != exited || $code != 0 || ${policy:-no} != no ]]; then
+    elif [[ $state != exited || $code != 0 || $policy != no ]]; then
       [[ $state != running ]] || state="running, but $health"
       [[ $state != exited ]] || state="stopped (exit code $code)"
-      echo "container ${name#/} is $state"
+      echo "container ${id:0:12} is $state"
       return 0
     fi
   done <<<"$out"
@@ -1492,7 +1512,7 @@ cmd_adopt() {
 # pin [PROJECT...]: see the pin section. Changes nothing but the clone and the pin. If
 # there is a pin already, both stay as they are until the new commit has passed.
 cmd_pin() {
-  local s p out listing commit tmp daemon
+  local s p out listing commit tmp daemon projects line place places="{}"
   local -a reserved=() stacks=()
   local -A known=() in_repo=() named=()
   acquire_lock || die "another gitmops run is active"
@@ -1515,10 +1535,10 @@ cmd_pin() {
   for s in "${stacks[@]}"; do
     in_repo[$s]=1
   done
-  out=$(compose_projects)
+  projects=$(compose_projects)
   while IFS=' ' read -r p _; do
     [[ -z $p ]] || known[$p]=1
-  done <<<"$out"
+  done <<<"$projects"
   for p in "$@"; do
     [[ -n ${known[$p]:-} ]] || die "there is no compose project ${p@Q} on this host"
     named[$p]=1
@@ -1538,7 +1558,15 @@ cmd_pin() {
       [[ -n $p && -z ${named[$p]:-} ]] || continue
       reserved+=("$p")
     done <<<"$out"
+    # Naming a project again is how to say that it is right where it is now.
+    places=$(jq -c '.reserved | delpaths($ARGS.positional | map([.]))' "$(pin_file)" --args "$@")
   fi
+  while IFS= read -r line; do
+    p=${line%% *}
+    [[ -n $p && -n ${named[$p]:-} ]] || continue
+    place=$(project_place "${line#* }")
+    places=$(jq -c --arg p "$p" --arg place "$place" '.[$p] = ((.[$p] // []) + [$place] | unique)' <<<"$places")
+  done <<<"$projects"
   out=$(pin_conflicts "${reserved[@]}")
   if [[ -n $out ]]; then
     log "error: not pinned: $(one_line "$out")"
@@ -1546,9 +1574,8 @@ cmd_pin() {
     die "not pinned, nothing stopped; every project needs its stack, or name it: gitmops pin PROJECT"
   fi
   tmp=$(mktemp "$(pin_file).XXXXXX")
-  jq -n --arg commit "$commit" --arg daemon "$daemon" --arg time "$(now)" --arg stacks "$listing" \
-    '{commit: $commit, daemon: $daemon, time: $time, stacks: ($stacks | split("\n")), reserved: $ARGS.positional}' \
-    --args "${reserved[@]}" >"$tmp"
+  jq -n --arg commit "$commit" --arg daemon "$daemon" --arg time "$(now)" --arg stacks "$listing" --argjson reserved "$places" \
+    '{commit: $commit, daemon: $daemon, time: $time, stacks: ($stacks | split("\n")), reserved: $reserved}' >"$tmp"
   # The pin first: if this is cut short, use_pin moves the clone.
   state_commit "$tmp" "$(pin_file)"
   g merge --ff-only --quiet "$commit"
