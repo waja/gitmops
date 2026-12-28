@@ -68,7 +68,7 @@ jobs:
           printf 'checking: %s\n' "${scripts[@]}"
           shellcheck "${scripts[@]}"
           # No shebang, so the file list above skips it.
-          shellcheck -s bash tests/test_helper.bash
+          shellcheck -s bash tests/*_helper.bash
 
       - name: bats
         run: bats tests/

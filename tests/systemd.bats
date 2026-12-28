@@ -7,6 +7,8 @@
 # request, as root and with a running systemd (CI does that):
 #   sudo MOPSTEST_SYSTEMD=1 bats tests/systemd.bats
 
+load page_helper
+
 UNIT=mopstest-gitmops
 ETC=/etc/systemd/system
 BASE=/srv/mopstest-gitmops
@@ -149,4 +151,39 @@ $BASE/docker
   run writable
   [ "$status" -ne 0 ]
   [ "$(systemctl show "$UNIT.service" -p ExecMainStatus --value)" = 226 ]
+}
+
+@test "the docker check of temporary-paths.md finds the settings of the unit" {
+  local rename="s|/etc/gitmops/gitmops.conf|$BASE/conf|; s|gitmops\.service|$UNIT.service|g; s|gitmops-check|$UNIT-check|g"
+  mkdir "$BASE/bin"
+  cat >"$BASE/bin/docker" <<'EOF'
+#!/bin/bash
+[[ ${DOCKER_HOST:-} != unix://* || -e ${DOCKER_HOST#unix://} ]] || exit 1
+echo "id:${DOCKER_HOST-unset}:${DOCKER_CONTEXT-unset}:${DOCKER_CERT_PATH-unset}"
+EOF
+  chmod 755 "$BASE/bin/docker"
+  echo "PATH=$BASE/bin:\$PATH" >"$BASE/conf"
+  echo 'DOCKER_CERT_PATH=/from/a file' >"$BASE/env"
+  # The directory is missing: it stops the service, but must not stop the check.
+  cat >"$ETC/$UNIT.service.d/20-docker.conf" <<CONF
+[Service]
+Environment="DOCKER_CONTEXT=a 50%% \\"b\\""
+EnvironmentFile=$BASE/env
+ReadWritePaths=/srv/$UNIT-missing
+ExecStartPre=/bin/false
+CONF
+  export DOCKER_HOST=tcp://shell
+  PATH=$BASE/bin:$PATH
+  run_block 'service_docker=' "$rename" >"$BASE/out"
+  cat "$BASE/out"
+  [ "$(cat "$BASE/out")" = 'SAME DOCKER, go on: id:unset:a 50% "b":/from/a file' ]
+  [ -z "${DOCKER_HOST+x}" ]
+  # A socket below /tmp: there for the shell, hidden from the service.
+  mkdir "/var/tmp/$UNIT"
+  : >"/var/tmp/$UNIT/sock"
+  echo "DOCKER_HOST=unix:///var/tmp/$UNIT/sock" >>"$BASE/conf"
+  run_block 'service_docker=' "$rename" >"$BASE/out"
+  cat "$BASE/out"
+  [[ $(cat "$BASE/out") == "STOP: service reaches no Docker, shell id:unix://"* ]]
+  [ ! -e "/run/systemd/system/$UNIT-check.service" ]
 }

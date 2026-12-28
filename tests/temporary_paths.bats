@@ -8,27 +8,7 @@
 
 load test_helper
 
-PAGE="$BATS_TEST_DIRNAME/../docs/temporary-paths.md"
-
-# block TEXT: the first sh block of the page that contains TEXT.
-block() {
-  awk -v text="$1" '
-    /^ *```sh$/ { inside = 1; code = ""; next }
-    /^ *```$/ { if (inside && index(code, text)) { printf "%s", code; found = 1; exit } inside = 0; next }
-    inside { code = code $0 "\n" }
-    END { exit !found }' "$PAGE"
-}
-
-# run_block TEXT [SED]: runs that block in this shell, changed by the sed script. Fails if
-# the page has no such block.
-run_block() {
-  local code
-  code=$(block "$1") || {
-    echo "no block with: $1"
-    return 1
-  }
-  eval "$(sed "${2:-}" <<<"$code")"
-}
+load page_helper
 
 # A deployed stack with data and secrets below $T/old. $1: the clone is inside or
 # outside STATE_DIR.
@@ -396,4 +376,73 @@ $T/conf" ]
     [ "$(jq -r .status "$new_state/state/app.json")" = ok ]
     [ -e "$new_stacks/app/container.conf/docker-compose.yml" ]
   done
+}
+
+# The Docker check of step 1. $1: what the service has in its environment, as NAME=VALUE.
+docker_check() {
+  local service=("$@")
+  mkdir -p "$T/run/systemd/system" "$T/bin"
+  # A docker whose daemon depends on everything that can select one.
+  cat >"$T/bin/docker" <<'EOF'
+#!/bin/bash
+[[ "$*" == "info --format {{.ID}}" ]] || exit 99
+[[ ${DOCKER_HOST:-} != *gone* ]] || { echo "cannot connect" >&2; exit 1; }
+echo "id:$HOME:${DOCKER_HOST-unset}:${DOCKER_CONTEXT-unset}:${DOCKER_TLS_VERIFY-unset}"
+EOF
+  chmod +x "$T/bin/docker"
+  systemctl() {
+    local unit="$T/run/systemd/system/gitmops-check.service"
+    case $* in
+      "cat gitmops.service") echo '[Service]' ;;
+      "start gitmops-check.service")
+        # shellcheck disable=SC2046
+        env -i PATH="$PATH" HOME="${service_home:-$HOME}" "${service[@]}" \
+          $(sed -n 's/^ExecStart=//p' "$unit" | tail -n 1) \
+          >"$(sed -n 's/^StandardOutput=file://p' "$unit")" 2>"$T/journal"
+        ;;
+    esac
+  }
+  PATH=$T/bin:$PATH
+  run_block 'service_docker=' "s|/etc/gitmops/gitmops.conf|$T/docker.conf|; s|/run/|$T/run/|g" >"$T/check"
+  cat "$T/check"
+  # Nothing is left behind.
+  [ -z "$(find "$T/run" -type f)" ]
+}
+
+@test "temporary paths: the shell gets the docker settings of the service" {
+  # Neither the shell nor an empty value may win.
+  echo 'DOCKER_HOST="tcp://conf host"' >"$T/docker.conf"
+  export DOCKER_HOST=tcp://shell DOCKER_CONTEXT=shell DOCKER_TLS_VERIFY=1
+  docker_check DOCKER_HOST=tcp://dropin DOCKER_TLS_VERIFY=
+  grep -q '^SAME DOCKER, go on: id:' "$T/check"
+  [ "$(env | grep '^DOCKER_\(HOST\|CONTEXT\|TLS\)' | sort)" = "DOCKER_HOST=tcp://conf host
+DOCKER_TLS_VERIFY=" ]
+  # Only the drop-in sets one.
+  : >"$T/docker.conf"
+  docker_check DOCKER_CONTEXT=dropin
+  grep -q '^SAME DOCKER' "$T/check"
+  [ "$(env | grep '^DOCKER_\(HOST\|CONTEXT\|TLS\)')" = DOCKER_CONTEXT=dropin ]
+}
+
+@test "temporary paths: another docker than that of the service stops the move" {
+  local service_home
+  : >"$T/docker.conf"
+  service_home=/elsewhere
+  docker_check
+  grep -q '^STOP: service id:/elsewhere:.*, shell id:' "$T/check"
+  service_home=
+  docker_check DOCKER_HOST=unix:///gone
+  grep -qx 'STOP: service reaches no Docker, shell reaches none' "$T/check"
+  # The service does not even start.
+  systemctl() { [ "$1" != start ]; }
+  run_block 'service_docker=' "s|/run/|$T/run/|g" >"$T/check"
+  grep -q '^STOP: service reaches no Docker' "$T/check"
+}
+
+@test "temporary paths: no gitmops command that changes something before the docker check" {
+  local check first
+  check=$(grep -n 'Only go on if it prints `SAME DOCKER`' "$PAGE" | cut -d: -f1)
+  first=$(sed -n '/^## Move the data/,$p' "$PAGE" | grep -nE 'gitmops (run|pin|adopt)|docker compose' | head -n 1 | cut -d: -f1)
+  first=$((first + $(grep -n '^## Move the data' "$PAGE" | cut -d: -f1) - 1))
+  [ "$check" -lt "$first" ]
 }

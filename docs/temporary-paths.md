@@ -60,10 +60,7 @@ inside a container are not affected, because Docker handles those itself.
 Do this before you update to a version with these restrictions, or at least before the
 service runs again. You can move one, two or all three paths, to the default ones or to
 others. Do not run `gitmops` by hand unless a step says so. Until you are done, do not remove
-or rename stacks in the stacks repository. If none of the old directories is lost, run
-`gitmops run` once before step 1: then gitmops already knows what was removed before. Your
-shell must use the same Docker as the service for that, see the `DOCKER_*` settings in
-step 1.
+or rename stacks in the stacks repository.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
    for a reboot, stop a run that may be active, and store the real old directories, without
@@ -82,12 +79,50 @@ step 1.
    finished=
    ```
 
-   If `gitmops.conf` or a drop-in of the service sets one of `DOCKER_HOST`,
-   `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`, `DOCKER_TLS`, `DOCKER_TLS_VERIFY`
-   or `DOCKER_API_VERSION`, `export` the same in this shell. If your shell sets one that
-   they do not, `unset` it. Otherwise the commands below reach another Docker or none.
+   This shell must use the same Docker as the service, otherwise the commands below change
+   the wrong one. The settings can come from `gitmops.conf`, a drop-in or your shell. So
+   this starts a copy of the service that only prints its settings and the ID of its Docker,
+   replaces those of this shell with them and compares the IDs. It does not start gitmops and
+   changes nothing in Docker:
 
-   Then store the new ones. These are the defaults, change them if you want others. For a
+   ```sh
+   probe='. /etc/gitmops/gitmops.conf >/dev/null
+     for v in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_CERT_PATH DOCKER_TLS \
+       DOCKER_TLS_VERIFY DOCKER_API_VERSION; do
+       if [ -n "${!v+x}" ]; then export "$v"; printf "export %s=%q\n" "$v" "${!v}"; fi
+     done
+     printf "service_docker=%q\n" "$(docker info --format "{{.ID}}")"'
+   check=$(mktemp -d /run/gitmops-check.XXXXXX)
+   printf '%s\n' "$probe" >"$check/probe"
+   # The unit with all its drop-ins, but with another command that needs no directories.
+   systemctl daemon-reload
+   (systemctl cat gitmops.service && printf '%s\n' '[Service]' ExecCondition= \
+     ExecStartPre= ExecStart= ExecStartPost= ExecStop= ExecStopPost= StateDirectory= \
+     ReadWritePaths= "ExecStart=/bin/bash $check/probe" "StandardOutput=file:$check/out" \
+     StandardError=journal) >/run/systemd/system/gitmops-check.service &&
+     systemctl daemon-reload && systemctl start gitmops-check.service || :
+   unset DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_CERT_PATH DOCKER_TLS \
+     DOCKER_TLS_VERIFY DOCKER_API_VERSION service_docker
+   if [ -s "$check/out" ]; then . "$check/out"; fi
+   shell_docker=$(docker info --format '{{.ID}}') || :
+   rm -r "$check" /run/systemd/system/gitmops-check.service
+   systemctl daemon-reload
+   if [ -n "$service_docker" ] && [ "$service_docker" = "$shell_docker" ]; then
+     echo "SAME DOCKER, go on: $shell_docker"
+   else
+     echo "STOP: service ${service_docker:-reaches no Docker}, shell ${shell_docker:-reaches none}"
+   fi
+   ```
+
+   Only go on if it prints `SAME DOCKER`. Otherwise `journalctl -u gitmops-check.service`
+   says why the service does not reach its Docker, for example because the socket is below
+   `/tmp`. Two different IDs mean that something else differs, such as `HOME`, which selects
+   the Docker context: use a shell from `sudo -i`. Do this again in every new shell.
+
+   Then, if none of the old directories is lost, run `gitmops run` once. It may deploy
+   stacks. After it, gitmops knows what was removed from the repository before.
+
+   Now store the new directories. These are the defaults, change them if you want others. For a
    path that does not move, use the old one, for example `new_state=$old_state`:
 
    ```sh
@@ -259,6 +294,9 @@ step 1.
    systemctl daemon-reload
    ```
 
+   Then repeat the Docker check of step 1. It now shows whether the new version of the
+   service reaches the same Docker, too.
+
 9. Only if `STACK_ROOT` moved: `gitmops run` starts the stacks in their new directories.
    It waits until they are healthy and reports those that are not. gitmops does not
    deploy orphans, start them by hand. Then compare `docker compose ls` with the first list
@@ -372,8 +410,8 @@ mkdir -p "$STATE_DIR" "${REPO_DIR:-$STATE_DIR/repo}" "$STACK_ROOT"
 Only if `STATE_DIR` was gone: gitmops does not know any more which compose project belongs to
 which stack. As soon as you stop one, Docker does not know it either, and a stack that is
 added to the repository in the meantime could take over its name. So install the new version
-now, but do not start its service yet. Then set the `DOCKER_*` variables in this shell as
-described below the first commands of step 1, and pin the commit before you stop anything:
+now, but do not start its service yet. Then do the Docker check of step 1 in this shell. Only
+if it prints `SAME DOCKER`, pin the commit before you stop anything:
 
 ```sh
 gitmops pin
