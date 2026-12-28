@@ -186,5 +186,7 @@ state, nothing says whose a compose project is once its containers are taken dow
   healthcheck, and every service in `running` is among them. A container of another
   service with `restart: "no"` may have ended with exit code 0. A stopped, crashed or
   missing project keeps the pin, and so does another one with the same name.
+- A gitmops version without `pin` ignores this file. Do not go back to one before the pin
+  is gone.
 - Until then every `run` checks this again and ends with an error, and `last_ok` stays, so
   monitoring notices a forgotten pin.

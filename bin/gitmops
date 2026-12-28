@@ -1096,14 +1096,16 @@ same_daemon() {
 # RESERVED (as in the pin), and no stack has the name or the directory of another
 # project. Call it plainly, not from "if" or "||": a failure in it must end gitmops.
 pin_conflicts() {
-  local s out line project wd root dir listing
+  local s out line project wd root dir listing p
   local -A named=() ours=() seen=() taken=()
   out=$(jq -r 'to_entries[] | .key as $p | .value.dirs[] | "\($p) \(.)"' <<<"$1")
   while IFS= read -r line; do
     [[ -n $line ]] || continue
     project=${line%% *} wd=${line#* }
     named[$project]=1
-    [[ -z $wd ]] || taken[${wd%/container.conf}]=$project
+    [[ -n $wd ]] || continue
+    wd=$(place_dir "$wd")
+    taken["$wd"]=$project
   done <<<"$out"
   root=$(realpath -m -- "$STACK_ROOT")
   listing=$(repo_stacks)
@@ -1122,10 +1124,14 @@ pin_conflicts() {
     project=$(project_name "$s")
     [[ -z ${named[$project]:-} ]] || echo "stack $s: compose project $project belongs to something else that has no stack; rename the stack, or take it out of the repo until the pin is gone"
     # Its containers may be down, so foreign_project does not see them, but its files
-    # must not be replaced.
-    out=$(project_place "$dir")
-    [[ -z ${taken[$out]:-} || ${taken[$out]} == "$project" ]] ||
-      echo "stack $s: its directory belongs to compose project ${taken[$out]}, which has no stack; rename the stack, or take it out of the repo until the pin is gone"
+    # must not be replaced. The sync deletes everything in container.conf that is not in
+    # the repo, so nothing below it may be reserved either.
+    for wd in "${!taken[@]}"; do
+      p=${taken[$wd]}
+      [[ $wd == "$dir" || $wd/ == "$dir"/container.conf/* ]] || continue
+      [[ $p == "$project" ]] ||
+        echo "stack $s: $wd belongs to compose project $p, which has no stack; rename the stack, or take it out of the repo until the pin is gone"
+    done
   done <<<"$listing"
   out=$(compose_projects)
   while IFS= read -r line; do
@@ -1199,6 +1205,17 @@ project_place() {
   echo "$dir"
 }
 
+# The other way round: print the directory a recorded place is now. Compare only these,
+# a directory that stays where it is can get into or out of STACK_ROOT when that moves.
+place_dir() {
+  local root dir=$1
+  if [[ $dir == ./* ]]; then
+    root=$(realpath -m -- "$STACK_ROOT")
+    dir=$root/${dir#./}
+  fi
+  realpath -m -- "$dir"
+}
+
 # Print the services of a project that run, one per line.
 running_services() {
   docker_clean ps --filter "label=com.docker.compose.project=$1" \
@@ -1214,9 +1231,9 @@ running_services() {
 # meant to restart may have ended. Call it plainly, not from "if" or "||": a failure in
 # it must end gitmops.
 not_restored() {
-  local out line state health code policy id service place places s
+  local out line state health code policy id service wd places s
   local -a ids=()
-  local -A up=()
+  local -A up=() dirs=()
   out=$(docker_clean ps -aq --filter "label=com.docker.compose.project=$1" </dev/null 2>/dev/null) ||
     die "still pinned: cannot list the containers on this host"
   if [[ -z $out ]]; then
@@ -1224,7 +1241,11 @@ not_restored() {
     return 0
   fi
   mapfile -t ids <<<"$out"
-  places=$(jq -c --arg p "$1" '.reserved[$p].dirs' "$(pin_file)")
+  places=$(jq -r --arg p "$1" '.reserved[$p].dirs[]' "$(pin_file)")
+  while IFS= read -r wd; do
+    [[ -z $wd ]] || wd=$(place_dir "$wd")
+    dirs["$wd/"]=1
+  done <<<"$places"
   # The directory last, it may be empty or have spaces. No names: container_name can come
   # from secrets.env.
   out=$(docker_clean inspect --type container --format \
@@ -1232,9 +1253,10 @@ not_restored() {
     "${ids[@]}" </dev/null 2>/dev/null) || die "still pinned: cannot inspect the containers of compose project $1"
   while IFS= read -r line; do
     read -r state health code policy id service _ <<<"$line"
-    place=$(project_place "${line#"$state $health $code $policy $id $service "}")
-    if ! jq -e --arg place "$place" 'index($place) != null' <<<"$places" >/dev/null; then
-      echo "container ${id:0:12} belongs to ${place:-no recorded directory}, not to $(jq -r 'join(", ")' <<<"$places"); if that is right, run 'gitmops pin $1'"
+    wd=${line#"$state $health $code $policy $id $service "}
+    [[ -z $wd ]] || wd=$(realpath -m -- "$wd")
+    if [[ -z ${dirs["$wd/"]:-} ]]; then
+      echo "container ${id:0:12} belongs to ${wd:-no recorded directory}, not to ${places//$'\n'/, }; if that is right, run 'gitmops pin $1'"
       return 0
     fi
     if [[ $state == running && ($health == none || $health == healthy) ]]; then

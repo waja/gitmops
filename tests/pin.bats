@@ -350,7 +350,7 @@ CASES
 @test "pin: a new stack cannot get the directory of a reserved project" {
   local dir
   lost_state
-  for dir in new new/container.conf; do
+  for dir in new new/container.conf new/container.conf/sub; do
     projects "app $STACK_ROOT/app" "old $STACK_ROOT/$dir"
     rm -f "$STATE_DIR/pin.json"
     gm pin old
@@ -364,7 +364,7 @@ CASES
     run gm pin
     echo "$output"
     [ "$status" -eq 1 ]
-    [[ $output == *"stack new: its directory belongs to compose project old, which has no stack"* ]]
+    [[ $output == *"stack new: $STACK_ROOT/$dir belongs to compose project old, which has no stack"* ]]
     cmp "$STATE_DIR/pin.json" "$T/pin.json"
     run gm run
     [ "$status" -eq 1 ]
@@ -409,6 +409,31 @@ CASES
   mv "$STACK_ROOT" "$T/moved"
   sed -i "s|^STACK_ROOT=.*|STACK_ROOT='$T/moved'|" "$T/gitmops.conf"
   projects "app $T/moved/app" "old $T/moved/old"
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+}
+
+@test "pin: a reserved directory stays protected when STACK_ROOT moves to it" {
+  lost_state
+  mkdir -p "$T/moved/old/container.conf"
+  echo precious >"$T/moved/old/container.conf/docker-compose.yml"
+  projects "app $STACK_ROOT/app" "x.old $T/moved/old"
+  gm pin x.old
+  [ "$(jq -c '.reserved | map_values(.dirs)' "$STATE_DIR/pin.json")" = "{\"x.old\":[\"$(realpath "$T/moved/old")\"]}" ]
+  sed -i "s|^STACK_ROOT=.*|STACK_ROOT='$T/moved'|" "$T/gitmops.conf"
+  projects "app $T/moved/app"
+  add_stack old
+  commit_push old
+  run gm pin
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack old: "*"/moved/old belongs to compose project x.old, which has no stack"* ]]
+  run gm run
+  [ "$status" -eq 1 ]
+  [ -e "$STATE_DIR/pin.json" ]
+  [ "$(cat "$T/moved/old/container.conf/docker-compose.yml")" = precious ]
+  # The project itself did not move, so it is back when it runs there again.
+  projects "app $T/moved/app" "x.old $T/moved/old"
   gm run
   [ ! -e "$STATE_DIR/pin.json" ]
 }
