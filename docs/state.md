@@ -174,10 +174,12 @@ state, nothing says whose a compose project is once its containers are taken dow
   and before it moved the clone. The new commit was already checked by then, so the
   recovery goes on with it. Only the clone in `REPO_DIR` changes, as with a normal
   fast-forward. It changes neither the pin nor when the pin is removed. If the clone is
-  gone, they clone the repository again and go back to `commit`.
-- They check the projects again right before they deploy or adopt anything. If one belongs
-  to no stack, a stack has the name or directory of another project or it is another
-  Docker daemon, nothing is deployed or stopped.
+  gone, they clone the repository again and go back to `commit`. If the branch was
+  rewritten and does not contain it any more, they stop and you need a new `gitmops pin`.
+- They check the projects again right before they deploy or adopt anything. Nothing
+  is deployed or stopped if one in `STACK_ROOT` belongs to no stack and is not in
+  `reserved`, if a stack has the name or directory of another project, wherever that is, or
+  if it is another Docker daemon.
 - Another `gitmops pin` keeps everything in `reserved`. Only for a project that is named
   again it records the current state. If it refuses the new commit, the pin and the clone
   stay as they were.

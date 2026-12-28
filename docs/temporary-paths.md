@@ -61,7 +61,9 @@ Do this before you update to a version with these restrictions, or at least befo
 service runs again. You can move one, two or all three paths, to the default ones or to
 others. Do not run `gitmops` by hand unless a step says so. Until you are done, do not remove
 or rename stacks in the stacks repository. If none of the old directories is lost, run
-`gitmops run` once before step 1: then gitmops already knows what was removed before.
+`gitmops run` once before step 1: then gitmops already knows what was removed before. Your
+shell must use the same Docker as the service for that, see the `DOCKER_*` settings in
+step 1.
 
 1. Open a root shell (`sudo -i`) and stay in it for all steps. Switch the timer off, also
    for a reboot, stop a run that may be active, and store the real old directories, without
