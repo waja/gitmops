@@ -418,10 +418,56 @@ EOF
   [ "$(env | grep '^DOCKER_\(HOST\|CONTEXT\|TLS\)' | sort)" = "DOCKER_HOST=tcp://conf host
 DOCKER_TLS_VERIFY=" ]
   # Only the drop-in sets one.
+  unset first_docker
   : >"$T/docker.conf"
   docker_check DOCKER_CONTEXT=dropin
   grep -q '^SAME DOCKER' "$T/check"
   [ "$(env | grep '^DOCKER_\(HOST\|CONTEXT\|TLS\)')" = DOCKER_CONTEXT=dropin ]
+}
+
+@test "temporary paths: gitmops in the shell must reach the docker of the service, too" {
+  # The drop-in sets a variable that only gitmops.conf uses.
+  echo 'DOCKER_HOST=${SITE_DOCKER:-tcp://fallback}' >"$T/docker.conf"
+  docker_check SITE_DOCKER=tcp://site
+  grep -q '^STOP: service id:.*tcp://site.*, shell id:.*tcp://site' "$T/check"
+  grep -q '^gitmops in this shell id:.*tcp://fallback' "$T/check"
+  export SITE_DOCKER=tcp://site
+  docker_check SITE_DOCKER=tcp://site
+  grep -q '^SAME DOCKER' "$T/check"
+  # The defaults of gitmops count, not what the shell has.
+  STATE_DIR=/shell
+  echo 'DOCKER_HOST=unix://$STATE_DIR/docker.sock' >"$T/docker.conf"
+  unset first_docker
+  docker_check
+  grep -q '^SAME DOCKER.*:unix:///var/lib/gitmops/docker.sock:' "$T/check"
+}
+
+@test "temporary paths: the docker of the service must not change during the move" {
+  : >"$T/docker.conf"
+  docker_check DOCKER_HOST=tcp://one
+  docker_check DOCKER_HOST=tcp://one
+  grep -q '^SAME DOCKER' "$T/check"
+  docker_check DOCKER_HOST=tcp://two
+  grep -q '^STOP: the service used id:.*tcp://one.* before, now id:.*tcp://two' "$T/check"
+  docker_check DOCKER_HOST=tcp://one
+  grep -q '^SAME DOCKER' "$T/check"
+}
+
+@test "temporary paths: a symlink on the way to a new directory stops the copy" {
+  old_host outside
+  mkdir "$T/old/shared"
+  ln -s "$T/old/shared" "$STATE_DIR/shared"
+  start_move "$T/new" '$old_repo' '$new_state/shared/stacks'
+  copy
+  cat "$T/copy"
+  grep -qx 'STOP, do not go on' "$T/copy"
+  grep -q "^$T/new/shared/stacks is really $T/old/shared/stacks, choose another path$" "$T/copy"
+  [ -z "$(ls -A "$T/old/shared")" ]
+  # Another path, and the copy goes on.
+  new_stacks=$T/stacks
+  copy
+  grep -qx 'ALL COPIED, go on' "$T/copy"
+  [ "$(cat "$T/stacks/app/data/file")" = precious ]
 }
 
 @test "temporary paths: another docker than that of the service stops the move" {
@@ -432,7 +478,7 @@ DOCKER_TLS_VERIFY=" ]
   grep -q '^STOP: service id:/elsewhere:.*, shell id:' "$T/check"
   service_home=
   docker_check DOCKER_HOST=unix:///gone
-  grep -qx 'STOP: service reaches no Docker, shell reaches none' "$T/check"
+  grep -qx 'STOP: service reaches no Docker, shell reaches none,' "$T/check"
   # The service does not even start.
   systemctl() { [ "$1" != start ]; }
   run_block 'service_docker=' "s|/run/|$T/run/|g" >"$T/check"

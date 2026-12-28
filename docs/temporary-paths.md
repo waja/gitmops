@@ -82,11 +82,12 @@ or rename stacks in the stacks repository.
    This shell must use the same Docker as the service, otherwise the commands below change
    the wrong one. The settings can come from `gitmops.conf`, a drop-in or your shell. So
    this starts a copy of the service that only prints its settings and the ID of its Docker,
-   replaces those of this shell with them and compares the IDs. It does not start gitmops and
-   changes nothing in Docker:
+   replaces those of this shell with them and compares the IDs, also with the Docker that
+   gitmops would use from this shell. It does not start gitmops and changes nothing in Docker:
 
    ```sh
-   probe='. /etc/gitmops/gitmops.conf >/dev/null
+   probe='STATE_DIR=/var/lib/gitmops REPO_DIR= STACK_ROOT=/srv/docker
+     . /etc/gitmops/gitmops.conf >/dev/null
      for v in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_CERT_PATH DOCKER_TLS \
        DOCKER_TLS_VERIFY DOCKER_API_VERSION; do
        if [ -n "${!v+x}" ]; then export "$v"; printf "export %s=%q\n" "$v" "${!v}"; fi
@@ -105,19 +106,25 @@ or rename stacks in the stacks repository.
      DOCKER_TLS_VERIFY DOCKER_API_VERSION service_docker
    if [ -s "$check/out" ]; then . "$check/out"; fi
    shell_docker=$(docker info --format '{{.ID}}') || :
+   gitmops_docker=$(eval "$(bash "$check/probe")"; echo "$service_docker") || :
    rm -r "$check" /run/systemd/system/gitmops-check.service
    systemctl daemon-reload
-   if [ -n "$service_docker" ] && [ "$service_docker" = "$shell_docker" ]; then
-     echo "SAME DOCKER, go on: $shell_docker"
+   if [ -z "$service_docker" ] || [ "$service_docker" != "$shell_docker" ] ||
+     [ "$service_docker" != "$gitmops_docker" ]; then
+     echo "STOP: service ${service_docker:-reaches no Docker}, shell ${shell_docker:-reaches none},"
+     echo "gitmops in this shell ${gitmops_docker:-reaches none}"
+   elif [ "${first_docker:=$service_docker}" != "$service_docker" ]; then
+     echo "STOP: the service used $first_docker before, now $service_docker"
    else
-     echo "STOP: service ${service_docker:-reaches no Docker}, shell ${shell_docker:-reaches none}"
+     echo "SAME DOCKER, go on: $service_docker"
    fi
    ```
 
    Only go on if it prints `SAME DOCKER`. Otherwise `journalctl -u gitmops-check.service`
    says why the service does not reach its Docker, for example because the socket is below
    `/tmp`. Two different IDs mean that something else differs, such as `HOME`, which selects
-   the Docker context: use a shell from `sudo -i`. Do this again in every new shell.
+   the Docker context, or a variable from a drop-in that `gitmops.conf` uses: use a shell from
+   `sudo -i` and `export` that variable. Do this again in every new shell.
 
    Then, if none of the old directories is lost, run `gitmops run` once. It may deploy
    stacks. After it, gitmops knows what was removed from the repository before.
@@ -230,6 +237,10 @@ or rename stacks in the stacks repository.
        *"|$1>$2|"*) echo "already copied: $2"; return 0 ;;
        *">$2|"*) echo "$2 is already used"; return 1 ;;
      esac
+     # A symlink that came along with STATE_DIR can lead back to an old place.
+     if [ "$(realpath -m "$2")" != "$2" ]; then
+       echo "$2 is really $(realpath -m "$2"), choose another path"; return 1
+     fi
      if [ ! -d "$1" ]; then echo "$1 does not exist"; return 1; fi
      case $2/ in "$1"/*) echo "$2 is inside $1"; return 1 ;; esac
      if mountpoint -q "$2"; then echo "$2 is a mount point"; return 1; fi
@@ -294,8 +305,8 @@ or rename stacks in the stacks repository.
    systemctl daemon-reload
    ```
 
-   Then repeat the Docker check of step 1. It now shows whether the new version of the
-   service reaches the same Docker, too.
+   Then repeat the Docker check of step 1 in the same shell. It now shows whether the new
+   version of the service still reaches the Docker where you stopped the stacks.
 
 9. Only if `STACK_ROOT` moved: `gitmops run` starts the stacks in their new directories.
    It waits until they are healthy and reports those that are not. gitmops does not

@@ -176,20 +176,21 @@ state, nothing says whose a compose project is once its containers are taken dow
   fast-forward. It changes neither the pin nor when the pin is removed. If the clone is
   gone, they clone the repository again and go back to `commit`. If the branch was
   rewritten and does not contain it any more, they stop and you need a new `gitmops pin`.
-- They check the projects again right before they deploy or adopt anything. Nothing
-  is deployed or stopped if one in `STACK_ROOT` belongs to no stack and is not in
-  `reserved`, if a stack has the name or directory of another project, wherever that is, or
-  if it is another Docker daemon.
+- They check the projects again right before they deploy or adopt anything. Nothing is
+  deployed or stopped if one in `STACK_ROOT` belongs to no stack and is not in `reserved`,
+  if a stack has the name or directory of another project, wherever that is, or if it is
+  another Docker daemon.
 - Another `gitmops pin` keeps everything in `reserved`. Only for a project that is named
   again it records the current state. If it refuses the new commit, the pin and the clone
-  stay as they were.
+  stay as they were, but a lost clone is back.
 - It is removed when every stack is `ok` and every project in `reserved` is back: all its
   containers belong to the recorded directory and run, and are healthy if they have a
   healthcheck, and every service in `running` is among them, with at least as many
-  containers. A container of another service with `restart: "no"` may have ended with exit
-  code 0. A stopped, crashed or missing project keeps the pin, and so does another one
-  with the same name.
+  containers. Then a further container with `restart: "no"` may have ended with exit code
+  0. A stopped, crashed or missing project keeps the pin, and so does another one with the
+  same name.
 - A gitmops version without `pin` ignores this file. Do not go back to one before the pin
   is gone.
-- Until then every `run` checks this again and ends with an error, and `last_ok` stays, so
-  monitoring notices a forgotten pin.
+- Until then every `run` checks this again and ends with an error (only not if another run
+  is active, then it does nothing), and `last_ok` stays, so monitoring notices a forgotten
+  pin.
