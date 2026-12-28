@@ -13,9 +13,10 @@
 # file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
 # "docker ps" (without compose) counts as stack "-", subcommand "ps": -.ps, -.ps.out.
 # "docker ps -aq --filter label=...=PROJECT" and "docker inspect" read
-# $DOCKER_MOCK_DIR/-.containers, one per line: project, state, health, exit code,
-# restart policy and directory, by default the one in -.ps.out. Without this file every
-# project in -.ps.out has one that runs. Their IDs are c1, c2 and so on.
+# $DOCKER_MOCK_DIR/-.containers, one per line: project or project/service (by
+# default "web"), state, health, exit code, restart policy and directory, by default the
+# one in -.ps.out. Without this file every project in -.ps.out has one that runs. Their
+# IDs are c1, c2 and so on. "docker ps --filter ..." prints the services that run.
 # "docker info" likewise; it prints -.info.out, or a fixed ID.
 # Anything else but "docker compose ..." fails with 99 so unexpected calls are loud, and
 # so does a script file with something other than 0-255 in it.
@@ -134,12 +135,18 @@ containers() {
   fi
 }
 if [[ $stack == - && $sub == ps && ${2:-} == -aq ]]; then
-  containers | awk -v p="${4##*=}" '$1 == p {print "c" NR}'
+  containers | awk -v p="${4##*=}" '$1 == p || index($1, p "/") == 1 {print "c" NR}'
+elif [[ $stack == - && $sub == ps && ${2:-} == --filter ]]; then
+  containers | awk -v p="${3##*=}" '$2 == "running" && ($1 == p || index($1, p "/") == 1) {
+    print index($1, "/") ? substr($1, length(p) + 2) : "web"
+  }'
 elif [[ $stack == - && $sub == inspect && $code -eq 0 ]]; then
   for id in "${@:6}"; do
     read -r project state health exit_code policy dir < <(containers | sed -n "${id#c}p")
+    service=web
+    [[ $project != */* ]] || service=${project#*/} project=${project%%/*}
     [[ -n $dir ]] || dir=$(sed -n "s|^$project ||p" "$DOCKER_MOCK_DIR/-.ps.out" | head -n 1)
-    echo "$state $health $exit_code $policy $id $dir"
+    echo "$state $health $exit_code $policy $id $service $dir"
   done
 elif [[ $sub == ps && -f $DOCKER_MOCK_DIR/$stack.ps.out ]]; then
   cat "$DOCKER_MOCK_DIR/$stack.ps.out"

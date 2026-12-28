@@ -18,7 +18,7 @@ projects() {
   [ $# -eq 0 ] || printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/-.ps.out"
 }
 
-# containers LINE...: "project state health exit-code restart-policy [directory]".
+# containers LINE...: "project[/service] state health exit-code restart-policy [directory]".
 containers() {
   printf '%s\n' "$@" >"$DOCKER_MOCK_DIR/-.containers"
 }
@@ -111,7 +111,7 @@ field() {
   [[ $output == *"there is no compose project 'typo' on this host"* ]]
   [ ! -e "$STATE_DIR/pin.json" ]
   gm pin old deep lost
-  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["./old"],"deep":["./tools/deep"],"lost":[""]}' ]
+  [ "$(jq -c '.reserved | map_values(.dirs)' "$STATE_DIR/pin.json")" = '{"old":["./old"],"deep":["./tools/deep"],"lost":[""]}' ]
   nothing_deployed
 }
 
@@ -183,9 +183,9 @@ field() {
   add_stack app v2
   commit_push fix
   gm pin
-  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
+  [ "$(jq -c '.reserved | map_values(.dirs)' "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
   gm pin old
-  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
+  [ "$(jq -c '.reserved | map_values(.dirs)' "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
   # A stack with its name and directory must not take it over.
   pinned=$(head_of "$WORK")
   add_stack old
@@ -300,7 +300,7 @@ running unhealthy 0 always|container c1 is running, but unhealthy
 CASES
   [ "$n" -eq 10 ]
   # One that runs does not make up for another, and another project does not count.
-  containers "old running none 0 always" "old exited none 0 always"
+  containers "old running none 0 always" "old/db exited none 0 always"
   held "container c2 is stopped (exit code 0)"
   containers "app running none 0 always" "older running none 0 always"
   held "it has no containers"
@@ -310,8 +310,8 @@ CASES
   only_old_is_missing
   held "it has no containers"
   projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
-  containers "old exited none 0 no" "old running healthy 0 always" \
-    "old running none 0 always"
+  containers "old/job exited none 0 no" "old running healthy 0 always" \
+    "old/db running none 0 always"
   gm run
   [ ! -e "$STATE_DIR/pin.json" ]
   [ -n "$(field _repo last_ok)" ]
@@ -338,11 +338,68 @@ CASES
   rm "$DOCKER_MOCK_DIR/-.containers"
   projects "app $STACK_ROOT/app" "old /opt/old"
   gm pin
-  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
+  [ "$(jq -c '.reserved | map_values(.dirs)' "$STATE_DIR/pin.json")" = '{"old":["./old"]}' ]
   run gm run
   [ "$status" -eq 1 ]
   gm pin old
-  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = '{"old":["/opt/old"]}' ]
+  [ "$(jq -c '.reserved | map_values(.dirs)' "$STATE_DIR/pin.json")" = '{"old":["/opt/old"]}' ]
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+}
+
+@test "pin: a new stack cannot get the directory of a reserved project" {
+  local dir
+  lost_state
+  for dir in new new/container.conf; do
+    projects "app $STACK_ROOT/app" "old $STACK_ROOT/$dir"
+    rm -f "$STATE_DIR/pin.json"
+    gm pin old
+    cp "$STATE_DIR/pin.json" "$T/pin.json"
+    # Taken down for the recovery, so docker does not know it any more.
+    projects "app $STACK_ROOT/app"
+    mkdir -p "$STACK_ROOT/new/container.conf"
+    echo precious >"$STACK_ROOT/new/container.conf/docker-compose.yml"
+    add_stack new
+    commit_push new
+    run gm pin
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ $output == *"stack new: its directory belongs to compose project old, which has no stack"* ]]
+    cmp "$STATE_DIR/pin.json" "$T/pin.json"
+    run gm run
+    [ "$status" -eq 1 ]
+    [ "$(cat "$STACK_ROOT/new/container.conf/docker-compose.yml")" = precious ]
+    [ "$(grep -c '^new ' "$DOCKER_LOG")" -eq 0 ]
+    git -C "$WORK" rm -rq hosts/host01/new
+    commit_push without
+  done
+}
+
+@test "pin: a clone that is lost comes back on the pinned commit" {
+  only_old_is_missing
+  rm -rf "$STATE_DIR/repo"
+  held "it has no containers"
+  # A new pin that is refused leaves it there, too.
+  rm -rf "$STATE_DIR/repo"
+  run gm pin
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ $output == *"stack old: compose project old belongs to something else"* ]]
+  held "it has no containers"
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
+  rm -rf "$STATE_DIR/repo"
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+}
+
+@test "pin: a reserved project directly in STACK_ROOT moves with it" {
+  lost_state
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT"
+  gm pin old
+  [ "$(jq -c '.reserved | map_values(.dirs)' "$STATE_DIR/pin.json")" = '{"old":["./"]}' ]
+  mv "$STACK_ROOT" "$T/moved"
+  sed -i "s|^STACK_ROOT=.*|STACK_ROOT='$T/moved'|" "$T/gitmops.conf"
+  projects "app $T/moved/app" "old $T/moved"
   gm run
   [ ! -e "$STATE_DIR/pin.json" ]
 }
@@ -352,6 +409,28 @@ CASES
   mv "$STACK_ROOT" "$T/moved"
   sed -i "s|^STACK_ROOT=.*|STACK_ROOT='$T/moved'|" "$T/gitmops.conf"
   projects "app $T/moved/app" "old $T/moved/old"
+  gm run
+  [ ! -e "$STATE_DIR/pin.json" ]
+}
+
+@test "pin: every service that ran before the recovery has to run again" {
+  lost_state
+  projects "app $STACK_ROOT/app" "old $STACK_ROOT/old"
+  containers "old running none 0 no" "old/db running none 0 no" "old/job exited none 0 no"
+  gm pin old
+  [ "$(jq -c .reserved.old.running "$STATE_DIR/pin.json")" = '["db","web"]' ]
+  cp "$STATE_DIR/pin.json" "$T/pin.json"
+  # It ended cleanly, but it is no job.
+  containers "old running none 0 no" "old/db exited none 0 no" "old/job exited none 0 no"
+  held "service db ran before and does not run now"
+  containers "old running none 0 no"
+  held "service db ran before and does not run now"
+  # A plain new pin does not forget it, naming the project does.
+  gm pin
+  [ "$(jq -c .reserved "$STATE_DIR/pin.json")" = "$(jq -c .reserved "$T/pin.json")" ]
+  run gm run
+  [ "$status" -eq 1 ]
+  containers "old running none 0 no" "old/db running none 0 no"
   gm run
   [ ! -e "$STATE_DIR/pin.json" ]
 }
