@@ -247,7 +247,7 @@ remove or rename stacks in the stacks repository.
      if [ -e "$2.incomplete" ]; then echo "delete $2.incomplete first"; return 1; fi
      if [ -e "$2" ] && [ -n "$(ls -A "$2")" ]; then echo "$2 is not empty"; return 1; fi
      mkdir -p "$(dirname "$2")" && cp -aT "$1" "$2.incomplete" &&
-       mv -T "$2.incomplete" "$2" && finished="$finished|$1>$2|" && echo "copied: $1 -> $2"
+       command mv -T "$2.incomplete" "$2" && finished="$finished|$1>$2|" && echo "copied: $1 -> $2"
    }
    copy_unless_in_state() {
      if [ "${1#"$old_state"/}" = "${2#"$new_state"/}" ]; then return 0; fi

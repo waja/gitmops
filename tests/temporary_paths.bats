@@ -89,7 +89,7 @@ $T/stacks" ]
   echo 'PASSWORD=x/tmp/y' >"$stacks/password/secrets.env"
   printf '%s\n' "STACK_ROOT='$stacks'" 'DOCKER_HOST=unix:///tmp/docker.sock' >"$T/conf"
   # grep reports the paths that do not exist here with its status.
-  run_block 'grep -rlsF /tmp/' "s|/etc/gitmops/gitmops.conf|$T/conf|" >"$T/out" || true
+  run_block 'grep -rlsF /tmp/' "s|/etc/gitmops/gitmops.conf|$T/conf|; s|/etc/systemd/|$T/systemd/|" >"$T/out" || true
   cat "$T/out"
   [ "$(cat "$T/out")" = "$stacks/env/container.conf/docker-compose.yml
 $stacks/password/secrets.env
@@ -193,6 +193,8 @@ $T/conf" ]
   mkdir -p "$T/new/state" "$T/new/stacks/app"
   echo other >"$T/new/stacks/app/file"
   start_move "'$T/new/state'" '$new_state/repo' "'$T/new/stacks'"
+  # With an alias for `mv -i`, a declined question would look like success.
+  mv() { :; }
   copy || true
   cat "$T/copy"
   [ -e "$new_state/state/app.json" ]
