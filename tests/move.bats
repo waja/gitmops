@@ -382,6 +382,15 @@ PY
   runs
 }
 
+@test "a path that leaves container.conf again is no file from Git" {
+  moved
+  mounts app_db "$STACK_ROOT/app/container.conf/../data"
+  refused "moved here from host host02, waiting for a confirmation"
+  [[ $output == *"container.conf/../data on /data"* ]]
+  rmdir "$STACK_ROOT/app/data"
+  refused "but this data is missing: bind mount of service web"
+}
+
 @test "a move that was merged from a branch with several commits is recognized" {
   moved
   git -C "$WORK" reset -q --hard HEAD^
@@ -481,6 +490,28 @@ PY
   runs
 }
 
+@test "the directory that is used in a volume must be there, and a link to another one is another one" {
+  moved
+  vol=$T/vol
+  mkdir -p "$vol/one" "$vol/two"
+  jq -n --arg d "$vol" '{Name: "app_db", Driver: "local", Mountpoint: $d, Options: null}' >"$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  jq '.services.web.volumes[0].volume.subpath = "my db"' "$DOCKER_MOCK_DIR/app.config-json.out" >"$T/sub"
+  cp "$T/sub" "$DOCKER_MOCK_DIR/app.config-json.out"
+  refused "this data is missing: volume db of service web (app_db, directory my db, on /db)"
+  ln -s one "$vol/my db"
+  refused "waiting for a confirmation; "
+  confirm
+  ln -sfn two "$vol/my db"
+  refused "waiting for a confirmation (the one that is there does not fit"
+  confirm
+  # gone again after the confirmation: refused before "down", and tried again
+  mv "$vol/two" "$vol/three"
+  refused "this data is missing: volume db of service web"
+  [ "$(field app failed_tree)" = none ]
+  mv "$vol/three" "$vol/two"
+  runs
+}
+
 @test "the confirmation works with a space in the path of STATE_DIR" {
   STATE_DIR="$T/state dir"
   sed -i "s|^STATE_DIR=.*|STATE_DIR='$STATE_DIR'|" "$T/gitmops.conf"
@@ -568,6 +599,220 @@ mounted() {
   confirm
   # STACK_ROOT is mounted onto itself there
   mounted "$STACK_ROOT ext4 /dev/vda1 11-root $STACK_ROOT"
+  runs
+}
+
+# during SUBCOMMAND COMMAND: run COMMAND right before that docker compose call for app
+during() {
+  printf '#!/usr/bin/env bash\nif [[ "$1 $2" == "app %s" ]]; then %s; fi\n' "$1" "$2" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+}
+
+# calls: the compose calls that change app, in order
+calls() { sed -nE 's/^app .* (down|up) .*/\1/p' "$DOCKER_LOG" | xargs; }
+
+@test "an image that is only built during up does not make the data of a moved stack look changed" {
+  moved
+  jq -n --arg d "$STACK_ROOT/app/data" '{services: {web: {build: ".",
+    volumes: [{type: "bind", source: $d, target: "/data"}]}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  docker_script - image 1
+  refused "it will use: bind mount of service web"
+  [[ $output == *"the image is not here yet"* ]]
+  confirm
+  echo '{"/cache": {}}' >"$DOCKER_MOCK_DIR/-.image.out"
+  during up "rm '$DOCKER_MOCK_DIR/-.image'"
+  runs
+  [ "$(calls)" = "down up" ]
+}
+
+@test "a data directory that gitmops cannot keep open during the start is reported" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  # as on a network share where root has no rights
+  chmod 0300 "$STACK_ROOT/app/data"
+  as=()
+  [ "$(id -u)" -ne 0 ] || as=(setpriv "--bounding-set=-dac_override,-dac_read_search")
+  run "${as[@]}" "$BATS_TEST_DIRNAME/../bin/gitmops" -c "$T/gitmops.conf" run
+  chmod 0700 "$STACK_ROOT/app/data"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(field app status)" = ok ]
+  [[ $output == *"stack app: cannot keep the bind mount of service web open during the start, so an unmount is not prevented"* ]]
+  [[ $output != *"$STACK_ROOT/app/data"* ]]
+}
+
+# mounts_change: a confirmed move with its data on a disk, and in $T the mount tables
+# "right" and others that could take its place
+mounts_change() {
+  local data=$STACK_ROOT/app/data
+  moved
+  mounted
+  cp "$FINDMNT_OUT" "$T/gone"
+  mounted "$data ext4 /dev/sdb1 33-disk /"
+  cp "$FINDMNT_OUT" "$T/swapped"
+  # one mount in the other, as findmnt shows it
+  mounted "$data ext4 /dev/sdb1 22-disk /" "$data/media nfs4 nas:/media - /"
+  jq '.filesystems[0].children |= [.[0] + {children: .[1:]}]' "$FINDMNT_OUT" >"$T/right"
+  sed 's|nas:/media|nas:/other|' "$T/right" >"$T/below"
+  cp "$T/right" "$FINDMNT_OUT"
+  refused "waiting for a confirmation"
+  confirm
+}
+
+@test "a mount that goes away or is replaced during down: the stack does not start" {
+  mounts_change
+  for other in gone swapped below; do
+    during down "cp '$T/$other' '$FINDMNT_OUT'"
+    : >"$DOCKER_LOG"
+    run gm run
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [ "$(calls)" = down ]
+    [[ $output == *"app: failed: not started, its data has changed during docker compose down: moved here from"*"does not fit"* ]]
+    [ "$(field app status)" = failed ]
+    [ "$(field app failed_tree)" = none ]
+    # not started later either
+    rm "$DOCKER_MOCK_DIR/hook"
+    refused "does not fit"
+    cp "$T/right" "$FINDMNT_OUT"
+  done
+  # the same one is back: the confirmation still counts
+  runs
+}
+
+@test "a directory that goes away during down is not created by the start" {
+  moved
+  refused "waiting for a confirmation"
+  confirm
+  during down "rmdir '$STACK_ROOT/app/data'"
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(calls)" = down ]
+  [[ $output == *"changed during docker compose down: "*"this data is missing"* ]]
+  [ ! -e "$STACK_ROOT/app/data" ]
+}
+
+@test "a mount that goes away or is replaced during up: the stack is taken down again" {
+  mounts_change
+  for other in gone swapped below; do
+    for code in 0 1; do
+      docker_script app up "$code"
+      during up "cp '$T/$other' '$FINDMNT_OUT'"
+      : >"$DOCKER_LOG"
+      run gm run
+      echo "$output"
+      [ "$status" -eq 1 ]
+      [ "$(calls)" = "down up down" ]
+      [[ $output == *"app: failed: its data has changed during docker compose up, taken down again: moved here from"* ]]
+      [ "$(field app status)" = failed ]
+      [ "$(field app failed_tree)" = none ]
+      [ -e "$STATE_DIR/moved/app" ]
+      rm "$DOCKER_MOCK_DIR/hook"
+      refused "does not fit"
+      cp "$T/right" "$FINDMNT_OUT"
+    done
+  done
+  docker_script app up 0
+  # it says so if the containers may still run
+  during up "cp '$T/gone' '$FINDMNT_OUT'"
+  docker_script app down 0 1
+  run gm run
+  [[ $output == *"docker compose down failed as well, so its containers may still run"* ]]
+  rm "$DOCKER_MOCK_DIR/hook"
+  docker_script app down 0
+  cp "$T/right" "$FINDMNT_OUT"
+  runs
+}
+
+@test "a failed start of a moved stack whose data is still there is an ordinary failure" {
+  mounts_change
+  docker_script app up 1
+  run gm run
+  [ "$status" -eq 1 ]
+  [ "$(calls)" = "down up" ]
+  [[ $output == *"app: failed: docker compose up"* ]]
+  [ "$(field app failed_tree)" != none ]
+}
+
+@test "with a secrets.env a change during the deployment does not show the paths" {
+  moved
+  touch "$STACK_ROOT/app/secrets.env"
+  refused "waiting for a confirmation"
+  confirm
+  mounted "$STACK_ROOT/app/data ext4 /dev/private 33-disk /"
+  cp "$FINDMNT_OUT" "$T/other"
+  mounted
+  for step in down up; do
+    during "$step" "cp '$T/other' '$FINDMNT_OUT'"
+    run gm run
+    [ "$status" -eq 1 ]
+    [[ $output == *"changed during docker compose $step"* ]]
+    [[ $output != */dev/private* && $output != *"$STACK_ROOT/app/data"* ]]
+    mounted
+  done
+}
+
+@test "with real mounts: no unmount while the stack starts, a forced one is noticed" {
+  real=$(PATH=${PATH#"$T/mocks:$BATS_TEST_DIRNAME/mocks:"} command -v findmnt)
+  unshare -rm true 2>/dev/null || skip "needs user namespaces"
+  moved
+  printf '#!/usr/bin/env bash\necho 11-disk\n' >"$T/mocks/blkid"
+  chmod +x "$T/mocks/blkid"
+  ln -s "$real" "$T/mocks/findmnt"
+  mkdir -p "$T/disk/data"
+  # the volume is a directory as well, on a disk of its own
+  mkdir -p "$T/disk/db" "$T/db"
+  jq -n --arg d "$T/db" '{Driver: "local", Mountpoint: $d}' >"$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  data=$STACK_ROOT/app/data
+  in_namespace() {
+    run unshare -rm bash -euc 'mount --bind "$1/disk/data" "$2"; mount --bind "$1/disk/db" "$1/db"
+      shift 2; "$@"' _ "$T" "$data" "$BATS_TEST_DIRNAME/../bin/gitmops" -c "$T/gitmops.conf" run
+    echo "$output"
+  }
+  in_namespace
+  [ "$status" -eq 1 ]
+  confirm
+  # in use between the last look and the end of "up"
+  during up "umount '$data' 2>'$T/data.err' || true; umount '$T/db' 2>'$T/db.err' || true"
+  in_namespace
+  [ "$status" -eq 0 ]
+  grep -q busy "$T/data.err"
+  grep -q busy "$T/db.err"
+  [ "$(field app status)" = ok ]
+  # these the kernel does not refuse
+  rm "$STATE_DIR/state/app.json" "$DOCKER_MOCK_DIR/hook"
+  in_namespace
+  confirm
+  for how in "umount -l '$data'" "mount -t tmpfs tmpfs '$data'" "umount -l '$T/db'"; do
+    during up "$how"
+    in_namespace
+    [ "$status" -eq 1 ]
+    [[ $output == *"changed during docker compose up, taken down again"* ]]
+  done
+}
+
+@test "volumes that docker mounts for running containers do not count below a path" {
+  moved
+  mounted
+  refused "waiting for a confirmation"
+  confirm
+  mounted "$STACK_ROOT/app/data/docker/volumes/nfs/_data nfs4 nas:/x - /"
+  echo "$STACK_ROOT/app/data/docker" >"$DOCKER_MOCK_DIR/-.info-root.out"
+  runs
+}
+
+@test "a mount that only looks like a volume of docker counts" {
+  moved
+  mounted "$STACK_ROOT/app/data/volumes/archive/_data nfs4 nas:/archive - /"
+  refused "waiting for a confirmation"
+  confirm
+  cp "$FINDMNT_OUT" "$T/right"
+  mounted
+  refused "does not fit"
+  # also if docker does not name its directory
+  docker_script - info 1
+  cp "$T/right" "$FINDMNT_OUT"
   runs
 }
 
@@ -665,6 +910,10 @@ mounted() {
   mounted
   refused "waiting for a confirmation (the one that is there does not fit"
   mounted "$disk nfs4 nas:/export - /"
+  # its directory is gone: docker would only notice after "down"
+  mv "$disk" "$T/gone"
+  refused "this data is missing: volume db of service web"
+  mv "$T/gone" "$disk"
   runs
 }
 

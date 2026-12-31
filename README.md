@@ -277,8 +277,9 @@ for Docker variables there too.
    Compare each line with what you copied: the data for that place in the container has
    to be in exactly that volume or path. That it exists is not enough. With a
    `secrets.env` the message leaves out the volume names and paths; the command in [Named
-   volumes](#named-volumes) shows them, as `source` and `target` under `mounts`. Run it
-   here with `/var/lib/gitmops/repo` for `<clone>`: this is gitmops' own clone
+   volumes](#named-volumes) shows them, as `source` and `target` under `mounts`. The
+   `source` of a volume is its key in the Compose files, look up its real name under
+   `names`; for a bind mount it is the path. Run it here with `/var/lib/gitmops/repo` for `<clone>`: this is gitmops' own clone
    (`REPO_DIR`), with exactly the version that the message is about. Your clone can
    differ from it, for example after a merge. Only if all of them are right, confirm with
    the command from the message and run `gitmops run` again: this starts the stack. If
@@ -291,7 +292,15 @@ for Docker variables there too.
    directory below it is left, and gitmops does not start the stack. It knows a
    filesystem by its UUID, one from the network by its source, so a reboot changes
    nothing. Only a `tmpfs` is another one after a reboot, and empty. gitmops looks
-   once, right before the start, and only for a move.
+   before `docker compose down`, before `up` and after it, and only for a move. If
+   something has changed after `up`, it takes the stack down again. It does not look
+   later: after a reboot Docker may start the containers before a filesystem is mounted,
+   so let the Docker service wait for it, with `RequiresMountsFor=` in a systemd drop-in.
+
+   To rule out writes below a missing mount, make the empty directory immutable while
+   nothing is mounted there: `chattr +i <mount point>`, for example on ext4 or XFS.
+   Without the mount, not even root in an ordinary container can write there then. The
+   mounted filesystem is not affected.
 
    If gitmops cannot tell which filesystem it is, for example because it has no UUID, you
    cannot confirm. Then check it yourself and start the stack by hand. gitmops has put the
@@ -432,6 +441,11 @@ start`:
 - The stack has left the repository by then: they stay stopped, the stack is an `orphan`.
 - The remote does not answer, so gitmops cannot tell: they stay stopped, the stack is
   `failed`, and the first run that reaches the remote decides.
+
+If the host has more than one Docker daemon, do not let gitmops use another one before that
+next run. It would not find the containers there and forget that it has stopped them: they
+stay stopped on the old daemon until you start them, their data is kept. In general,
+everything in `STATE_DIR` is about one daemon.
 
 The state file has the full names of the volumes until a deployment succeeds.
 

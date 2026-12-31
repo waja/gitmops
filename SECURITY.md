@@ -57,8 +57,24 @@ host paths, publish ports and run privileged containers. Therefore:
   confirmed which service mounts which volume or path where, and on which filesystem
   (`STATE_DIR/moved/<stack>`). gitmops checks that they exist, not that they hold the right
   data and all of it. If the stack is started on the new host while the old one still has
-  it in Git, that is no move. The filesystem is checked right before the stack is
-  started, not while it runs, and not for stacks that were not moved.
+  it in Git, that is no move. The filesystems are checked before `down`, right
+  before `up` and right after it. In between, gitmops keeps these directories open, so
+  that a normal `umount` is refused, also if gitmops is killed while Compose still runs.
+  Not prevented are `umount -l`, a mount on top, the unmount of a filesystem further
+  below such a directory, and the unmount of one that root may not read, such as an NFS
+  share with `root_squash` (gitmops reports that it cannot keep it open): gitmops takes the stack down again if it sees a change after
+  `up`, but until then the stack may have written to the wrong place. If the mount is back
+  by then, or the run was killed, that goes unnoticed. A network share that only stops
+  answering stays mounted, so nothing is written below it. gitmops cannot close this gap,
+  because Docker and not gitmops mounts the directory into the container. An immutable
+  mount point does, except for a mount on top: see "Move a stack to another host" in the
+  README. One case goes unnoticed in any case: the filesystem is mounted below a mount that
+  someone has made private (`mount --make-private`, systemd makes all mounts shared), and
+  it is unmounted while `gitmops.service` starts the stack. The unmount is not refused
+  then, and the service, which has its own view of the mounts, still sees the filesystem
+  while Docker does not. The immutable mount point helps here as well. Nothing is
+  checked later, for example when Docker starts the containers after a reboot, and not for
+  stacks that were not moved.
 - Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
 - `STATE_DIR` is `0711` and `state/` is `0755` with `0644` JSON files, so a

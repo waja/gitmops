@@ -119,6 +119,7 @@ removes it.
 | copying the files or a link | `sync_failed` | previous files*, nothing restarted |
 | `pull` | `pull_failed` | previous files*, nothing restarted |
 | data in volumes without a name, found only once the containers were stopped | `invalid` | previous files*, the old containers were stopped and started again. If that fails: `failed`, without `failed_tree`, and the next run tries it again |
+| for a stack that was moved here: the filesystem of its data is gone or another one after `down`, or after `up` | `failed`, without `failed_tree` | new files, the stack is down. If the second `down` fails, the message says so: containers may still run and write to the wrong place, stop them before you move any data. The next run looks again before it deploys |
 | `down`, `up --wait` | `failed` | new files, the stack may be down (no rollback yet) |
 
 \* If putting them back fails too, `container.conf/` may be inconsistent.

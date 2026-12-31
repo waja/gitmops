@@ -1073,9 +1073,10 @@ mount_table() {
 # survive a reboot, and are the same in a unit that has its own mount namespace. The
 # content of a tmpfs does not survive, so a new one is another one. An overlay has
 # neither, so it cannot be told. Only those of running containers do not count, they come and
-# go below the directory of docker, and neither do installed snaps.
+# go below the directory of docker, like the volumes that docker mounts there, and neither do
+# installed snaps.
 storage_of() {
-  local path table autofs kind type id target place shown="" out="" seen=""
+  local path table autofs kind type id target place shown="" out="" seen="" root=""
   # A name can end in newlines, the "x" keeps them.
   path=$(realpath -m -- "$1" && printf x) || return 1
   path=${path%$'\nx'}
@@ -1089,9 +1090,13 @@ storage_of() {
     done <<<"$autofs"
     table=$(mount_table) || return 1
   fi
+  # Without an answer from docker all of them count.
+  if [[ $table == *'/_data"'* ]]; then
+    root=$(docker_clean info --format '{{.DockerRootDir}}' </dev/null 2>/dev/null) || root=""
+  fi
   # The tree follows the parents of the mounts, so that a mount that another one hides
   # does not count.
-  out=$(jq -r --arg p "$path" '
+  out=$(jq -r --arg p "$path" --arg volumes "${root%/}/volumes/" '
     def covers($t; $p): $t == "/" or $p == $t or ($p | startswith($t + "/"));
     def at($p): ([.children[]? | select(covers(.target; $p))] | min_by(.target | length)) as $c |
       if $c then $c | at($p) else del(.children) end;
@@ -1111,6 +1116,8 @@ storage_of() {
       ($base | id($p)),
       ([$all | .. | objects | .target? // empty | select(. != $p and startswith(($p | rtrimstr("/")) + "/"))] | unique[] as $t |
         ($all | at($t)) | select(.target == $t) |
+        select(($volumes != "/volumes/" and ($t | startswith($volumes)) and
+          ($t[($volumes | length):] | test("^[^/]+/_data$"))) | not) |
         select((.fstype == "squashfs" and ($t | test("^(/var/lib/snapd)?/snap/"))) | not) |
         select((.fstype == "overlay" and ($t | test("/overlay2/[^/]+/merged$|/rootfs/overlayfs/[^/]+$|/io[.]containerd[.].*/rootfs$"))) | not) |
         select(.fstype | IN("tmpfs", "ramfs", "nsfs", "autofs", "rpc_pipefs", "binfmt_misc", "fusectl") | not) |
@@ -1137,23 +1144,34 @@ storage_of() {
   printf '%s\n%s' "$shown" "$seen"
 }
 
-# volume_storage NAME: storage_of for a volume. Docker mounts one with a type of its own,
-# such as nfs, itself, and "up" fails if it cannot. A bind mount in disguise is the same as
-# any other directory. The options can select the storage too (the server of an NFS volume),
-# so they count, but are not shown: some of them are credentials, which are left out. The
-# name of a device can belong to another disk after a reboot, so its UUID counts as well.
+# volume_path: the directory of the volume that "docker volume inspect" describes on stdin,
+# nothing if docker mounts it itself.
+volume_path() {
+  jq -j '(.Options // {}) as $o |
+    if .Driver != "local" then empty
+    elif ($o.device // "") == "" then .Mountpoint // empty
+    elif ($o.type // "none") == "none" or (($o.o // "") | split(",") | any(. == "bind" or . == "rbind")) then $o.device
+    else empty end'
+}
+
+# volume_storage NAME [SUBPATH]: storage_of for a volume, or for a directory in it. Docker
+# mounts one with a type of its own, such as nfs, itself, and "up" fails if it cannot. A
+# bind mount in disguise is the same as any other directory. The options can select the
+# storage too (the server of an NFS volume), so they count, but are not shown: some of them
+# are credentials, which are left out. The name of a device can belong to another disk after
+# a reboot, so its UUID counts as well. Fails with 2 if the directory of a bind mount in
+# disguise is missing, or SUBPATH.
 volume_storage() {
   local out device uuid=""
   out=$(docker_clean volume inspect --format '{{json .}}' "$1" </dev/null 2>/dev/null) || return 1
   # The "x" keeps newlines at the end, as in storage_of.
-  device=$(jq -j '(.Options // {}) as $o |
-    if .Driver != "local" then empty
-    elif ($o.device // "") == "" then .Mountpoint // empty
-    elif ($o.type // "none") == "none" or (($o.o // "") | split(",") | any(. == "bind" or . == "rbind")) then $o.device
-    else empty end' <<<"$out" && printf x) || return 1
+  device=$(volume_path <<<"$out" && printf x) || return 1
   device=${device%x}
   if [[ -n $device ]]; then
-    storage_of "$device"
+    [[ -e $device || -z $(jq -r '.Options.device // ""' <<<"$out") ]] || return 2
+    # Docker does not create it, "up" would fail. It can be a link in the volume.
+    [[ -z ${2:-} || ! -e $device || -e $device/$2 ]] || return 2
+    storage_of "$device${2:+/$2}"
   else
     device=$(jq -j '.Options.device // ""' <<<"$out" && printf x) || return 1
     device=${device%x}
@@ -1481,12 +1499,13 @@ not_running() {
       end] | unique | join(", ")' <<<"$out"
 }
 
-# data_problem STACK TREE: why a stack that is new on this host must not start with
+# data_problem STACK TREE [IMAGES]: why a stack that is new on this host must not start with
 # the data it would find here, nothing if it may. Compose itself would use a volume
 # of another stack with only a warning, and create what is missing as empty. A stack
 # that was moved here only starts once someone has confirmed for exactly this move
 # and tree which service mounts which volume or path where, and on which filesystem that
 # is: gitmops cannot know if the data there is the right one and complete.
+# IMAGES is the output of image_mounts if the images may have changed since, as in "up".
 # "secrets" is the caller's, as for dc; with it, names and paths are not shown.
 data_problem() {
   local stack=$1 name dir mounts from added out kind service value target key subpath shown project list="" absent="" token
@@ -1515,7 +1534,7 @@ data_problem() {
     return 0
   }
   if [[ -n $from ]]; then
-    out=$(image_mounts "$stack") || {
+    out=${3-$(image_mounts "$stack")} || {
       echo "cannot read the volumes that its images declare"
       return 0
     }
@@ -1547,8 +1566,8 @@ data_problem() {
     [[ -z $secrets ]] || shown=""
     printf -v value %b "$value"
     if [[ $kind == bind ]]; then
-      # Files from Git and sockets hold no data.
-      [[ $value != "$dir/container.conf/"* && ! -S $value ]] || continue
+      # Files from Git and sockets hold no data. Compose keeps a ".." in an absolute path.
+      [[ $(realpath -m -s -- "$value") != "$(realpath -m -s -- "$dir")/container.conf/"* && ! -S $value ]] || continue
       shown="bind mount of service $service$shown"
     else
       shown="volume $key of service $service$shown"
@@ -1575,9 +1594,14 @@ data_problem() {
       if [[ $kind == bind ]]; then
         stored=$(storage_of "$value") || stored=""
       else
-        stored=$(volume_storage "$value") || stored=""
+        out=0
+        printf -v subpath %b "$subpath"
+        stored=$(volume_storage "$value" "$subpath") || out=$?
+        ((out == 0)) || stored=""
       fi
-      if [[ -z $stored ]]; then
+      if [[ $kind != bind && $out == 2 ]]; then
+        absent+="${absent:+, }$shown"
+      elif [[ -z $stored ]]; then
         unknown+="${unknown:+, }$shown"
       else
         # The source of a filesystem can come from secrets.env, as a device in driver_opts.
@@ -1607,6 +1631,49 @@ data_problem() {
   [[ -d $STATE_DIR/moved ]] || mkdir -m 0700 "$STATE_DIR/moved"
   printf 'moved here from host %s, waiting for a confirmation%s; it will use: %s;%s if these hold the right data and it is complete, confirm with: echo %s > %q\n' \
     "$from" "$void" "$list" "${storages:+ stored on: $storages;}" "$token" "$STATE_DIR/moved/$stack"
+}
+
+# hold_data STACK: keep the paths open that the stack mounts, in the caller's "held". The
+# kernel refuses to unmount a filesystem that is in use, also from another mount namespace, so
+# what data_problem sees after this cannot go away the usual way until release_data. Not held:
+# mounts below these paths, volumes that docker mounts itself. Not refused: "umount -l", a
+# mount on top, and what cannot be opened, such as a directory on NFS that root may not
+# read: that is reported. The look after "up" is for all of these.
+hold_data() {
+  local mounts kind service value fd shown
+  mounts=$(stack_mounts "$1") || return 0
+  while IFS=$'\t' read -r kind service value _; do
+    printf -v value %b "$value"
+    shown="bind mount"
+    case $kind in
+      bind) ;;
+      volume | external)
+        shown=volume
+        # The "x" keeps newlines at the end, as in storage_of.
+        value=$(docker_clean volume inspect --format '{{json .}}' "$value" </dev/null 2>/dev/null | volume_path && printf x) || continue
+        value=${value%x}
+        ;;
+      *) continue ;;
+    esac
+    # Opening anything else, such as a pipe, could block.
+    [[ -d $value || -f $value ]] || continue
+    if { exec {fd}<"$value"; } 2>/dev/null; then
+      held+=("$fd")
+    else
+      # Without the path, it can come from secrets.env.
+      shown="stack $1: cannot keep the $shown of service $service open during the start, so an unmount is not prevented"
+      echo "gitmops: $shown" >&2
+      log "$shown"
+    fi
+  done <<<"$mounts"
+}
+
+release_data() {
+  local fd
+  for fd in "${held[@]}"; do
+    exec {fd}<&-
+  done
+  held=()
 }
 
 # Every stack needs a production.yml, so that a lost one is noticed and not
@@ -1706,7 +1773,8 @@ fail_stack() {
 # run lock. A failure is recorded before the files are put back: that removes the
 # marker, and a kill in between would leave no trace of the attempt.
 deploy_stack() {
-  local stack=$1 tree commit out other secrets="" done="nothing restarted"
+  local stack=$1 tree commit out other secrets="" done="nothing restarted" moved images up_error="" lost
+  local -a held=()
   tree=$(g rev-parse "HEAD:hosts/$HOST_NAME/$stack")
   commit=$(g rev-parse HEAD)
   log "stack=$stack deploying commit=${commit:0:7} tree=${tree:0:7}"
@@ -1754,6 +1822,8 @@ deploy_stack() {
     revert_stack_files "$stack" || true
     return 0
   fi
+  # The confirmation of a move is for the mounts that are there now, "down" can take a while.
+  moved=$(moved_from "$stack") || moved=unknown
   # From here on the stack is touched. The marker stays after a failure, so the
   # next sync starts from the last good files.
   state_set_restarting "$stack"
@@ -1765,7 +1835,34 @@ deploy_stack() {
     warn_left_behind "$stack"
     state_set_taken_over "$stack"
   fi
-  if ! out=$(dc "$stack" up -d --wait --wait-timeout "$WAIT_TIMEOUT" 2>&1); then
+  if [[ -n $moved ]]; then
+    hold_data "$stack"
+    if images=$(image_mounts "$stack"); then
+      out=$(data_problem "$stack" "$tree" "$images")
+    else
+      out="cannot read the volumes that its images declare"
+    fi
+    if [[ -n $out ]]; then
+      release_data
+      # No failed tree: the next run tries it again, once the data is back.
+      fail_stack "$stack" failed "$commit" "not started, its data has changed during docker compose down: $out"
+      return 0
+    fi
+  fi
+  out=$(dc "$stack" up -d --wait --wait-timeout "$WAIT_TIMEOUT" 2>&1) || up_error=1
+  if [[ -n $moved ]]; then
+    # Also if "up" has failed: its containers may run. It may have built an image, that
+    # does not change the data.
+    lost=$(data_problem "$stack" "$tree" "$images")
+    release_data
+    if [[ -n $lost ]]; then
+      done="taken down again"
+      dc "$stack" down --remove-orphans >/dev/null 2>&1 || done="docker compose down failed as well, so its containers may still run and write to the wrong place"
+      fail_stack "$stack" failed "$commit" "its data has changed during docker compose up, $done: $lost"
+      return 0
+    fi
+  fi
+  if [[ -n $up_error ]]; then
     fail_stack "$stack" failed "$commit" "docker compose up: $(failure_reason "$stack" "$out")" "$tree"
     return 0
   fi
