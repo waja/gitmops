@@ -420,12 +420,25 @@ A volume such as `- /var/lib/db`, or one that only the image declares, belongs t
 container. After `down` the old volume is still there, but the stack starts with a new
 and empty one. So for a stack that someone else has started, `adopt` and the first `run`
 look at the containers and stop if such a volume has files in it. An empty one is only
-mentioned by `adopt`: what is written to it later is not in the new one either.
+mentioned by `adopt`.
+
+A container can still write after that look. So before the first deployment takes such a
+stack down, also after `adopt`, gitmops stops its containers and looks again. If there is
+data now, it starts the old containers again and the stack is `invalid`. If gitmops is
+interrupted in between, the next run starts them again before it deploys anything, with two
+exceptions. In both, gitmops names the containers, so that you can start them with `docker
+start`:
+
+- The stack has left the repository by then: they stay stopped, the stack is an `orphan`.
+- The remote does not answer, so gitmops cannot tell: they stay stopped, the stack is
+  `failed`, and the first run that reaches the remote decides.
+
+The state file has the full names of the volumes until a deployment succeeds.
 
 gitmops cannot know if the files matter:
 
 - **Nobody needs them**, for example a cache: confirm with the command from the message.
-  This counts for exactly these volumes, until the stack is adopted or deployed.
+  This counts for exactly these volumes, until the stack is deployed.
 - **You need them:** find the volume with the command in step 3 of
   [Move a stack to another host](#move-a-stack-to-another-host). Give it a name in the
   Compose files, in the repository and in `container.conf/`. Take the stack down, without
@@ -434,7 +447,9 @@ gitmops cannot know if the files matter:
   stack again with the command from [Secrets](#secrets), check the data, and run
   `gitmops adopt <stack>`. Delete the old volume only after that.
 
-Once gitmops has deployed or adopted a stack, it does not look any more.
+Once gitmops has deployed a stack, it does not look any more: every later deployment
+starts with new and empty volumes without a name, whatever is in the old ones. So give
+every volume with data that you need a name.
 
 ## Stacks
 

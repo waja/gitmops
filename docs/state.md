@@ -37,8 +37,8 @@ of these changes, gitmops asks again. If a filesystem cannot be identified, no
 confirmation counts. A successful deployment removes the file.
 
 `unnamed/<stack>` is written the same way. It stands for the volumes without a name that
-the containers of a stack have before gitmops takes it over. A successful deployment or
-`adopt` removes it.
+the containers of a stack have before gitmops takes it over. A successful deployment
+removes it.
 
 ## `state/<stack>.json`
 
@@ -52,7 +52,11 @@ the containers of a stack have before gitmops takes it over. A successful deploy
 | `failed_tree` | optional: tree hash that failed |
 | `ack` | optional: `{"tree": ..., "time": ...}`, the acknowledgement of a known failure |
 | `restarting_since` | optional: when the stack was taken down by a deployment that has not succeeded since |
-| `taken_over` | optional: `true` once a first deployment has taken down what ran before, until one succeeds. While this and `tree` are missing, a deployment looks for data in volumes without a name |
+| `taken_over` | optional: `true` once a first deployment has taken down what ran before, until one succeeds. While this and `tree` are missing, or while `adopted` is set, a deployment looks for data in volumes without a name |
+| `adopted` | optional: `true` if `adopt` has recorded a stack that gitmops has never taken down, until a deployment does |
+| `stopped` | optional: `{"since": ..., "last": ..., "ids": [...], "gone": ...}`, the containers that a deployment has stopped for that look, until they run again or `down` has removed them. `since` is the first time, `last` the latest: `adopt <stack>` refuses a container from the list that is not running and was not started after `last`. `gone` is what `old_volumes` held before, or `null`. The next `run` that can ask the remote starts them, also if the clone cannot be fast-forwarded. With a `pin.json` its commit counts instead of the remote. Until then they stay stopped and the stack is `failed`: the remote may not have it any more. If they do not start, it stays `failed` and the run fails too. If the stack has left the repo, they stay stopped, the stack becomes an `orphan`, and this field goes, with `"left": true` only once its old files are back |
+| `old_volumes` | optional: the volumes without a name that these containers use, until they run again or a deployment succeeds. If `down` has removed some of them, it stays until a deployment succeeds, also if the others run again |
+| `filled` | optional: those of them that had data once the containers were stopped. They count as filled from then on |
 | `pending_since` | optional: since when a new tree waits to be deployed |
 
 ### `failed_tree`
@@ -69,14 +73,15 @@ the containers of a stack have before gitmops takes it over. A successful deploy
 ### `restarting_since`
 
 - Set right before `down`, removed only by a successful deployment or by `adopt`.
-  While it is set, `adopt` skips the stack, unless its status is `failed` or
-  `rolled_back` and the tree in Git is the `failed_tree`: that one `run` would not
-  deploy, so `adopt <stack>` can tell that it was repaired by hand. After `adopt`, `run`
-  does not deploy that tree any more. `adopt` only looks at stacks that are in the repo and have a
+  While it is set, `adopt` without a name skips the stack. `adopt <stack>` is how to say
+  that it was started by hand: it looks at the files and services as described below.
+  After `adopt`, `run` does not deploy that tree any more. `adopt` only looks at stacks that are in the repo and have a
   directory on the host.
 - Without a name, `adopt` changes no stack that gitmops knows already, unless its status
   is `ok` or `orphan` and the tree in Git is the deployed `tree`. With a name it only
   changes that stack, if its files are those in Git and its services run.
+- Also set when the containers are stopped to look at their volumes without a name, and
+  removed when all of them run again.
 - While it is set, the stack may be down. So the next run deploys it even if the
   tree in Git is the deployed `tree` again, but never the `failed_tree`.
 - It also covers a run that was killed in the middle, and later attempts that end
@@ -113,6 +118,7 @@ the containers of a stack have before gitmops takes it over. A successful deploy
 | no `production.yml` in the repo, two stacks with the same project name, `config`, a variable that is not set, existing containers under another project name or from another directory | `invalid` | previous files*, nothing restarted |
 | copying the files or a link | `sync_failed` | previous files*, nothing restarted |
 | `pull` | `pull_failed` | previous files*, nothing restarted |
+| data in volumes without a name, found only once the containers were stopped | `invalid` | previous files*, the old containers were stopped and started again. If that fails: `failed`, without `failed_tree`, and the next run tries it again |
 | `down`, `up --wait` | `failed` | new files, the stack may be down (no rollback yet) |
 
 \* If putting them back fails too, `container.conf/` may be inconsistent.

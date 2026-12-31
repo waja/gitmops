@@ -840,7 +840,7 @@ if flock -n "$STATE_DIR/gitmops.lock" true; then echo free; else echo held; fi >
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   gm run
-  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 16 held" ]
+  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 18 held" ]
   flock -n "$STATE_DIR/gitmops.lock" true
 }
 
