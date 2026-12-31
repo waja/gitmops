@@ -12,6 +12,7 @@ STATE_DIR/               0711  others may pass through, not list
   backups/               0700  files saved before each sync
     <stack>/             0700
   inflight/              0700  markers of file syncs that are not confirmed
+  moved/                 0700  confirmations for stacks moved here from another host
   tmp.*                  0700  exports of a running or killed file sync
   gitmops.lock           0600  run lock
   pin.json               0644  only during a recovery, see below
@@ -26,6 +27,14 @@ are skipped, never followed).
 
 All times are UTC in the form `2026-01-31T12:00:00Z`. Readers treat any other
 form as invalid.
+
+`moved/<stack>` is written by hand, with the command from gitmops' message, before a
+stack that was moved here from another host may start. Its content stands for one move
+and one tree in Git with the volumes and paths Compose resolves for each service, and for
+the filesystems that hold them (UUID or network source, and the path in it). If any
+of these changes, gitmops asks again. If a filesystem cannot be identified, no
+confirmation counts. A successful deployment removes the file.
+
 
 ## `state/<stack>.json`
 

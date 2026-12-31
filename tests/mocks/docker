@@ -12,14 +12,25 @@
 # Each call consumes the first line; the last line stays and repeats. Without a
 # file the call succeeds. Output: "compose ps" prints <stack>.ps.out if it exists.
 # "docker ps" (without compose) counts as stack "-", subcommand "ps": -.ps, -.ps.out.
-# "docker ps -aq --filter label=...=PROJECT" and "docker inspect" read
+# So do "docker volume ls" (-.volume, -.volume.out) and "docker context inspect"
+# (-.context, -.context.out, by default a local socket), and "image inspect" as "image"
+# (-.image, -.image.out, by default an image without volumes), "volume inspect" as
+# "volume-inspect" (by default a volume of the local driver) and "docker inspect" as
+# "inspect", and "docker info" for the directory of docker as "info-root". "docker ps" with
+# the IDs of the containers prints -.ps-id.out, "docker ps" for the containers of one
+# volume -.ps-volume.out. "compose config --format json" is subcommand "config-json" and
+# prints <stack>.config-json.out.
+# "docker stop" and "docker start" count as "stop" and "start". After "stop" no container
+# runs until "start": "docker ps" with IDs and without -a prints nothing then, or
+# -.ps-running.out if that exists, for containers that something else has started.
+# "docker ps -aq --filter label=...=PROJECT" and "docker inspect --type container" read
 # $DOCKER_MOCK_DIR/-.containers, one per line: project or project/service (by
 # default "web"), state, health, exit code, restart policy and directory, by default the
 # one in -.ps.out. Without this file every project in -.ps.out has one that runs. Their
 # IDs are c1, c2 and so on. "docker ps --filter ..." prints the services that run.
-# "docker info" likewise; it prints -.info.out, or a fixed ID.
-# Anything else but "docker compose ..." fails with 99 so unexpected calls are loud, and
-# so does a script file with something other than 0-255 in it.
+# "docker info" for the ID counts as "info" and prints -.info.out, or a fixed ID.
+# Anything else fails with 99 so unexpected calls are loud, and so does
+# a script file with something other than 0-255 in it.
 # Not safe for parallel calls (the scripts are consumed without a lock); gitmops
 # calls docker one command at a time.
 # <stack>.<subcommand>.err, if it exists, is printed to stderr by a failing call.
@@ -80,12 +91,12 @@ if [[ ${1:-} == compose ]]; then
     esac
   done
   [[ -n $stack ]] || stack=${PWD##*/}
-elif [[ ${1:-} == ps ]]; then
-  stack=-
-  sub="ps"
-elif [[ ${1:-} == info || ${1:-} == inspect ]]; then
+  [[ "$*" != "config --format json" ]] || sub=config-json
+elif [[ ${1:-} == ps || "${1:-} ${2:-}" == "volume ls" || "${1:-} ${2:-}" == "context inspect" || "${1:-} ${2:-}" == "image inspect" || "${1:-} ${2:-}" == "volume inspect" || ${1:-} =~ ^(inspect|stop|start|info)$ ]]; then
   stack=-
   sub=$1
+  [[ "$1 ${2:-}" != "volume inspect" ]] || sub=volume-inspect
+  [[ "$*" != *DockerRootDir* ]] || sub=info-root
 fi
 
 echo "${stack:--} $all_args" >>"$DOCKER_LOG"
@@ -134,22 +145,46 @@ containers() {
     awk '{print $1, "running none 0 unless-stopped"}' "$DOCKER_MOCK_DIR/-.ps.out"
   fi
 }
+out=$DOCKER_MOCK_DIR/$stack.$sub.out
+if [[ $sub == ps && "$*" == *"--filter volume="* ]]; then
+  out=$DOCKER_MOCK_DIR/-.ps-volume.out
+fi
+if [[ $sub == ps && "$*" == *"{{.ID}}"* ]]; then
+  out=$DOCKER_MOCK_DIR/-.ps-id.out
+  if [[ " $* " != *" -a "* && -e $DOCKER_MOCK_DIR/stopped ]]; then
+    out=$DOCKER_MOCK_DIR/-.ps-running.out
+  fi
+fi
+if ((code == 0)); then
+  case $stack.$sub in
+    -.stop) : >"$DOCKER_MOCK_DIR/stopped" ;;
+    -.start) rm -f "$DOCKER_MOCK_DIR/stopped" ;;
+  esac
+fi
 if [[ $stack == - && $sub == ps && ${2:-} == -aq ]]; then
   containers | awk -v p="${4##*=}" '$1 == p || index($1, p "/") == 1 {print "c" NR}'
 elif [[ $stack == - && $sub == ps && ${2:-} == --filter ]]; then
   containers | awk -v p="${3##*=}" '$2 == "running" && ($1 == p || index($1, p "/") == 1) {
     print index($1, "/") ? substr($1, length(p) + 2) : "web"
   }'
-elif [[ $stack == - && $sub == inspect && $code -eq 0 ]]; then
-  for id in "${@:6}"; do
+elif [[ $stack == - && $sub == inspect && ${2:-} == --type ]]; then
+  ((code != 0)) || for id in "${@:6}"; do
     read -r project state health exit_code policy dir < <(containers | sed -n "${id#c}p")
     service=web
     [[ $project != */* ]] || service=${project#*/} project=${project%%/*}
     [[ -n $dir ]] || dir=$(sed -n "s|^$project ||p" "$DOCKER_MOCK_DIR/-.ps.out" | head -n 1)
     echo "$state $health $exit_code $policy $id $service $dir"
   done
-elif [[ $sub == ps && -f $DOCKER_MOCK_DIR/$stack.ps.out ]]; then
-  cat "$DOCKER_MOCK_DIR/$stack.ps.out"
+elif [[ $sub =~ ^(ps|volume|volume-inspect|inspect|context|image|info-root|config-json)$ && -f $out ]]; then
+  cat "$out"
+elif [[ $sub == context ]]; then
+  echo unix:///var/run/docker.sock
+elif [[ $sub == image ]]; then
+  echo null
+elif [[ $sub == info-root ]]; then
+  echo /var/lib/docker
+elif [[ $sub == volume-inspect ]]; then
+  jq -n --arg n "${!#}" '{Name: $n, Driver: "local", Mountpoint: "/var/lib/docker/volumes/\($n)/_data", Options: null}'
 fi
 if [[ $sub == info && $code -eq 0 ]]; then
   cat "$DOCKER_MOCK_DIR/-.info.out" 2>/dev/null || echo daemon-1
