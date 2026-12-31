@@ -9,3 +9,11 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/bin/gitmops run
 SyslogIdentifier=gitmops
+
+# Everything is read-only, except the paths in gitmops.service.d/10-paths.conf.
+# Without that file only the private /tmp is writable. See SECURITY.md.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+# Without this, root could simply mount the read-only paths writable again.
+CapabilityBoundingSet=~CAP_SYS_ADMIN

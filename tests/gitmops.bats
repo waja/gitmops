@@ -406,3 +406,111 @@ FAKE
   [ "$status" -eq 0 ]
   [ "$(cat "$d/etc/gitmops/gitmops.conf")" = keep ]
 }
+
+# shellcheck disable=SC2030 # every test has its own status
+@test "install.sh installs the writable paths once and keeps the admin's" {
+  d="$T/dest"
+  paths="$d/etc/systemd/system/gitmops.service.d/10-paths.conf"
+  DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 0 ]
+  cmp "$BATS_TEST_DIRNAME/../systemd/gitmops.service.d/10-paths.conf" "$paths"
+  [ "$(stat -c %a "$paths")" = 644 ]
+  echo keep >"$paths"
+  DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$paths")" = keep ]
+}
+
+# install_with LINE...: runs install.sh over an existing gitmops.conf and 10-paths.conf.
+# Both must stay as they are.
+install_with() {
+  local d="$T/dest"
+  local conf="$d/etc/gitmops/gitmops.conf" paths="$d/etc/systemd/system/gitmops.service.d/10-paths.conf"
+  mkdir -p "${conf%/*}" "${paths%/*}"
+  printf '%s\n' "$@" >"$conf"
+  printf '%s\n' '[Service]' 'ReadWritePaths=/data' >"$paths"
+  cp "$conf" "$T/conf.before"
+  cp "$paths" "$T/paths.before"
+  DESTDIR="$d" run "$BATS_TEST_DIRNAME/../install.sh"
+  # shellcheck disable=SC2031 # the caller's own test sets it
+  [ "$status" -eq 0 ]
+  cmp "$conf" "$T/conf.before"
+  cmp "$paths" "$T/paths.before"
+}
+
+@test "install.sh does not warn about default and other permanent paths" {
+  DESTDIR="$T/new" run "$BATS_TEST_DIRNAME/../install.sh"
+  [ "$status" -eq 0 ]
+  [[ $output != *WARNING* ]]
+  # The hint for paths that install.sh cannot see is always there.
+  [[ $output == *docs/temporary-paths.md* ]]
+
+  install_with "$(cat "$BATS_TEST_DIRNAME/../etc/gitmops.conf.example")"
+  [[ $output != *WARNING* ]]
+  install_with 'STATE_DIR=/data/gitmops' 'REPO_DIR="/data/tmp/repo"' "STACK_ROOT='/srv/stacks'"
+  [[ $output != *WARNING* ]]
+  install_with 'STATE_DIR=/tmpfiles/gitmops' 'STACK_ROOT=/var/tmpdata' '#STATE_DIR=/tmp/old' \
+    'OTHER_DIR=/tmp/other' 'MY_STATE_DIR=/tmp/x'
+  [[ $output != *WARNING* ]]
+}
+
+@test "install.sh warns about paths below /tmp and /var/tmp" {
+  local line
+  for line in 'STATE_DIR=/tmp/gitmops' 'REPO_DIR="/var/tmp/repo"' "STACK_ROOT='/tmp'" \
+    '  export STATE_DIR=/var/tmp/state # comment' 'STACK_ROOT=/tmp;'; do
+    install_with 'REPO_URL=x' "$line"
+    echo "$line: $output"
+    [[ $line =~ (STATE_DIR|REPO_DIR|STACK_ROOT) ]]
+    [[ $output == *"WARNING: gitmops.conf has a path below /tmp or /var/tmp: ${BASH_REMATCH[1]}"$'\n'* ]]
+  done
+  # A failed search does not make the installation fail.
+  printf '#!/bin/sh\nexit 1\n' >"$T/mocks/sed"
+  chmod +x "$T/mocks/sed"
+  install_with 'STATE_DIR=/tmp/a'
+  rm "$T/mocks/sed"
+  install_with 'STATE_DIR=/tmp/a' 'REPO_DIR=/srv/repo' 'STACK_ROOT=/var/tmp/b'
+  [[ $output == *"/var/tmp: STACK_ROOT STATE_DIR"$'\n'* ]]
+}
+
+@test "install.sh does not run gitmops.conf" {
+  install_with "touch '$T/ran'" "STATE_DIR=/tmp/\$(touch '$T/ran')" 'exit 3'
+  [[ $output == *WARNING*STATE_DIR* ]]
+  [ ! -e "$T/ran" ]
+}
+
+# What systemd makes of these files is tested in systemd.bats.
+@test "gitmops.service is read-only, only 10-paths.conf allows the default paths" {
+  units="$BATS_TEST_DIRNAME/../systemd"
+  settings='^(ReadWritePaths|BindPaths|[A-Z][a-z]+Directory|Protect|Private|CapabilityBoundingSet)'
+  # Every write permission and restriction, so that no line is added, changed or
+  # lost unnoticed.
+  run grep -E "$settings" "$units/gitmops.service"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+CapabilityBoundingSet=~CAP_SYS_ADMIN' ]
+  run grep -vE '^(#|$)' "$units/gitmops.service.d/10-paths.conf"
+  [ "$output" = '[Service]
+StateDirectory=gitmops
+StateDirectoryMode=0711
+ReadWritePaths=-/srv/docker' ]
+  # No other drop-in is shipped, and these are the paths of the example config.
+  [ "$(ls "$units/gitmops.service.d")" = 10-paths.conf ]
+  conf="$BATS_TEST_DIRNAME/../etc/gitmops.conf.example"
+  grep -qx 'STATE_DIR="/var/lib/gitmops"' "$conf"
+  grep -qx 'REPO_DIR="/var/lib/gitmops/repo"' "$conf"
+  grep -qx 'STACK_ROOT="/srv/docker"' "$conf"
+}
+
+@test "SECURITY.md describes /root/.docker as an optional drop-in for build:" {
+  doc="$BATS_TEST_DIRNAME/../SECURITY.md"
+  # The list item about /root/.docker, up to the next one.
+  item=$(awk '/^- /{p = /\/root\/\.docker/} /^#/{p = 0} p' "$doc")
+  [[ "$item" == *$'`build:`'* ]]
+  [[ "$item" == *'systemctl edit gitmops.service'* ]]
+  [[ "$item" == *$'[Service]\n  ReadWritePaths=/root/.docker\n'* ]]
+  [[ "$item" == *'runs as root'* ]]
+  # It is mentioned nowhere else, for example as writable by default.
+  [ "$(grep -cF /root/.docker "$doc")" -eq "$(grep -cF /root/.docker <<<"$item")" ]
+}

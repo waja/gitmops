@@ -14,6 +14,7 @@ STATE_DIR/               0711  others may pass through, not list
   inflight/              0700  markers of file syncs that are not confirmed
   tmp.*                  0700  exports of a running or killed file sync
   gitmops.lock           0600  run lock
+  pin.json               0644  only during a recovery, see below
 ```
 
 The state files hold no secrets (stack name, status, tree and commit hashes,
@@ -151,3 +152,45 @@ the attempt has ended:
 
 `gitmops run` removes `tmp.*` directories left by killed syncs once it holds the
 run lock.
+
+## `pin.json`
+
+Written by `gitmops pin` after `STATE_DIR` was lost
+([when to use it](temporary-paths.md#if-the-old-files-are-already-gone)). Without the
+state, nothing says whose a compose project is once its containers are taken down.
+
+| Field | Meaning |
+| --- | --- |
+| `commit` | the commit the compose projects were checked against |
+| `daemon` | the ID of the Docker daemon they run on |
+| `time` | when |
+| `stacks` | the stacks of this host in that commit |
+| `reserved` | compose projects that have no stack, named by the operator: `dirs` where they were (`./` is `STACK_ROOT`), `running` the service of each container that ran |
+
+- While it exists, `run` and `adopt` do not fetch and only use `commit`, so a stack that
+  is added meanwhile cannot take over a name. If the clone is somewhere else, they stop,
+  with one exception: if `commit` is ahead of the clone, they move the clone forward to
+  it, but not further. This happens when `gitmops pin` was killed after it wrote the pin
+  and before it moved the clone. The new commit was already checked by then, so the
+  recovery goes on with it. Only the clone in `REPO_DIR` changes, as with a normal
+  fast-forward. It changes neither the pin nor when the pin is removed. If the clone is
+  gone, they clone the repository again and go back to `commit`. If the branch was
+  rewritten and does not contain it any more, they stop and you need a new `gitmops pin`.
+- They check the projects again right before they deploy or adopt anything. Nothing is
+  deployed or stopped if one in `STACK_ROOT` belongs to no stack and is not in `reserved`,
+  if a stack has the name or directory of another project, wherever that is, or if it is
+  another Docker daemon.
+- Another `gitmops pin` keeps everything in `reserved`. Only for a project that is named
+  again it records the current state. If it refuses the new commit, the pin and the clone
+  stay as they were, but a lost clone is back.
+- It is removed when every stack is `ok` and every project in `reserved` is back: all its
+  containers belong to the recorded directory and run, and are healthy if they have a
+  healthcheck, and every service in `running` is among them, with at least as many
+  containers. Then a further container with `restart: "no"` may have ended with exit code
+  0. A stopped, crashed or missing project keeps the pin, and so does another one with the
+  same name.
+- A gitmops version without `pin` ignores this file. Do not go back to one before the pin
+  is gone.
+- Until then every `run` checks this again and ends with an error (only not if another run
+  is active, then it does nothing), and `last_ok` stays, so monitoring notices a forgotten
+  pin.
