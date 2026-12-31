@@ -597,7 +597,7 @@ recover_interrupted_sync() {
 # Returns 0 when files and links are back, 2 when the files are back but a link is
 # missing or wrong, anything else when the files could not be restored.
 restore_interrupted_files() {
-  local stack=$1 stack_dir=$2 marker=$3 saved="" dest="" ident="" current="" src="" tmp="" rc=0
+  local stack=$1 stack_dir=$2 marker=$3 saved="" dest="" ident="" current="" src="" tmp="" out rc=0
   if [[ -L $marker || ! -f $marker ]]; then
     echo "gitmops: unreadable sync marker $marker, not touching stack $stack" >&2
     return 1
@@ -626,6 +626,11 @@ restore_interrupted_files() {
   current=$(dir_identity "$stack_dir/container.conf" 2>/dev/null) || current=""
   if [[ -z $ident || $current != "$ident" ]]; then
     echo "gitmops: $stack_dir/container.conf is missing or not the directory of the interrupted sync, not touching stack $stack; check the mount and the files, then remove $marker to give up the restore" >&2
+    return 1
+  fi
+  out=$(data_in_conf "$stack")
+  if [[ -n $out ]]; then
+    echo "gitmops: not restoring the files of stack $stack: $out" >&2
     return 1
   fi
   if [[ $saved == none ]]; then
@@ -767,7 +772,7 @@ export_container_conf() {
 # The caller must hold the run lock from before this call until the attempt has
 # ended: a second run would take the marker for an interrupted sync.
 sync_stack_files() {
-  local stack=$1 stack_dir stack_real ident tree commit tmp listing backup_root backup="" old_tree marker d rc=0
+  local stack=$1 stack_dir stack_real ident tree commit tmp out listing backup_root backup="" old_tree marker d rc=0
   # rsync --delete runs below: never trust the caller with the name or the root.
   [[ $stack =~ $STACK_NAME_RE ]] || die "refusing to sync invalid stack name ${stack@Q}"
   [[ -n $STACK_ROOT && $STACK_ROOT == /* ]] || die "STACK_ROOT must be an absolute path"
@@ -851,6 +856,14 @@ sync_stack_files() {
       echo "gitmops: backup of stack $stack failed, not syncing" >&2
       return 1
     fi
+  fi
+  # The caller has looked before, but the backup can take a while.
+  out=$(data_in_conf "$stack")
+  if [[ -n $out ]]; then
+    rm -rf -- "${tmp:?}"
+    [[ -z $backup ]] || rm -rf -- "${backup:?}"
+    echo "gitmops: not syncing stack $stack: $out" >&2
+    return 1
   fi
   # From here on container.conf may be half written until the marker is removed.
   if ! write_marker "$marker" "${backup:-none}" "$stack_real" "$commit" "$ident"; then
@@ -992,9 +1005,176 @@ foreign_project() {
   done <<<"$out"
 }
 
+# container_binds: the directories and files of this host that its containers mount, one
+# "container<TAB>true or false, if it may write<TAB>path" a line, escaped as by jq's @tsv.
+# All containers count, whoever started them and under whatever project, and also those that
+# do not run: they get the same directory when they start again. A volume can be a bind
+# mount in disguise, and a container may mount only a directory in it ("subpath"): docker
+# names that only in what the container was created with, and there the target is as typed
+# ("/a//db", "/a/../db"), in the list of mounts it is not. The directory of any other volume
+# counts too: someone can have mounted it in container.conf/ on the host. Fails if docker does.
+# A mount of a running container has a second line, with the path that the container itself
+# uses: if its source was a link that points elsewhere by now, only that one tells.
+container_binds() {
+  local out names line devices="" path
+  local -a ids=()
+  for _ in 1 2 3; do
+    out=$(docker_clean ps -a --no-trunc --format '{{.ID}}' </dev/null 2>/dev/null) || return 1
+    [[ -n $out ]] || return 0
+    mapfile -t ids <<<"$out"
+    # Fails as well if one of them, or its volume, has gone away since. Then look again.
+    out=$(docker_clean inspect --format '{"id": {{json .ID}}, "pid": {{json .State.Pid}}, "mounts": {{json .Mounts}}, "asked": {{json .HostConfig.Mounts}}}' \
+      "${ids[@]%% *}" </dev/null 2>/dev/null) || continue
+    names=$(jq -r '.mounts // [] | .[] | select(.Type == "volume" and (.Name // "") != "") | .Name' <<<"$out" | sort -u) || return 1
+    if [[ -n $names ]]; then
+      mapfile -t ids <<<"$names"
+      names=$(docker_clean volume inspect --format '{{json .}}' "${ids[@]}" </dev/null 2>/dev/null) || continue
+      names=$(jq -c 'select((.Options.device // "") != "")' <<<"$names") || return 1
+      while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        path=$(volume_path <<<"$line" && printf x) || return 1
+        devices+=$(jq -c --arg path "${path%x}" '{(.Name): $path}' <<<"$line") || return 1
+      done <<<"$names"
+    fi
+    jq -r --argjson devices "$(jq -cs 'add // {}' <<<"$devices")" '
+      def clean: reduce (split("/")[] | select(. != "" and . != ".")) as $part
+        ([]; if $part == ".." then .[:-1] else . + [$part] end) | "/" + join("/");
+      .id as $id | (.pid // 0) as $pid |
+      ([.asked // [] | .[] | {(.Target | clean): (.VolumeOptions.Subpath // "")}] | add // {}) as $sub | .mounts // [] | .[] |
+      (if .Type == "bind" then .Source
+      elif .Type == "volume" then
+        [$devices[.Name // ""], .Source | select((. // "") != "")][0] as $dir | $sub[.Destination | clean] as $in |
+        if $dir and ($in // "") != "" then $dir + "/" + $in else $dir end
+      else null end) as $path |
+      select(($path // "") != "") |
+      [$id // "unknown", .RW != false, ($path, if $pid > 0 then "/proc/\($pid)/root\(.Destination)" else empty end)] |
+      (.[:3], if .[3] then .[:2] + .[3:] else empty end) | @tsv' <<<"$out" || return 1
+    return 0
+  done
+  return 1
+}
+
+# path_in_root ROOT PATH: PATH below ROOT, the root directory of a container, without links.
+# Followed from here, an absolute link in the container, such as /var/run -> /run, would lead
+# to the files of the host, and realpath would take ROOT itself for a link.
+path_in_root() {
+  local todo=$2 done="" part link n=0
+  while [[ -n $todo ]]; do
+    todo=${todo#/} part=${todo%%/*}
+    todo=${todo#"$part"}
+    case $part in
+      '' | .) ;;
+      ..) done=${done%/*} ;;
+      *)
+        if [[ -L $1$done/$part ]]; then
+          ((++n <= 40)) || return 1
+          link=$(readlink -- "$1$done/$part" && printf x) || return 1
+          link=${link%$'\n'x}
+          [[ $link != /* ]] || done=""
+          todo=/$link$todo
+        else
+          done+=/$part
+        fi
+        ;;
+    esac
+  done
+  printf %s "$1$done"
+}
+
+# data_in_conf STACK: why container.conf/ of a stack must not be written, nothing if it may.
+# "rsync --delete" removes what is not in Git, also what a container keeps there, for example
+# if compose was started inside it, so that ./data is container.conf/data. The files in Git
+# do not tell: what counts are the mounts of the containers that are there now.
+#   - A directory that a container may write to: always, whatever is in it. A file that it
+#     creates between this look and rsync would be gone.
+#   - A file that a container may write to: unless its content is from Git.
+#   - What a container only reads: if it is not in Git, as the sync could not bring it back.
+# "From Git" is the version to deploy, the deployed one or that of an interrupted sync.
+# Changes nothing. Call it before any rsync into container.conf/, see SECURITY.md.
+data_in_conf() {
+  local stack=$1 dir real binds id rw path file rel oid c out list="" shown secret=""
+  local -A known=() inodes=() listed=()
+  dir=$(stack_dir "$stack")
+  [[ ! -e $dir/secrets.env ]] || secret=1
+  dir=$dir/container.conf
+  # Nothing there, so nothing to lose.
+  [[ -d $dir ]] || return 0
+  # Also if it is empty: a container could write there until rsync runs.
+  if ! find "$dir" -mindepth 1 -maxdepth 1 -quit || ! real=$(realpath -- "$dir" && printf x); then
+    echo "cannot read container.conf/"
+    return 0
+  fi
+  real=${real%$'\n'x}
+  if ! binds=$(container_binds); then
+    echo "cannot look at the mounts of the containers on this host, so container.conf/ could hold their data"
+    return 0
+  fi
+  [[ -n $binds ]] || return 0
+  # Also by inode: the same directory can be mounted at another path.
+  while IFS= read -r -d '' out; do
+    inodes["${out%%/*}"]=${out#*/}
+  done < <(find "$real" -printf '%D:%i/%P\0' 2>/dev/null)
+  c=$(sync_marker_commit "$stack")
+  for c in HEAD "$(state_get "$stack" commit)" "$c"; do
+    [[ -n $c ]] || continue
+    while IFS= read -r -d '' out; do
+      rel=${out#*$'\t'} oid=${out%%$'\t'*}
+      known["${rel#container.conf/}"]+=" ${oid##* } "
+    done < <(g ls-tree -r -z "$c:hosts/$HOST_NAME/$stack" -- container.conf 2>/dev/null)
+  done
+  while IFS=$'\t' read -r id rw path; do
+    printf -v path %b "$path"
+    if [[ $path =~ ^(/proc/[0-9]+/root)(/.*)$ ]]; then
+      path=$(path_in_root "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" && printf x) || continue
+      path=${path%x}
+    else
+      path=$(realpath -m -- "$path" && printf x) || continue
+      path=${path%$'\n'x}
+    fi
+    if [[ $path != "$real" && $path != "$real"/* ]]; then
+      out=$(stat -c %d:%i -- "$path" 2>/dev/null) || continue
+      [[ -n ${inodes[$out]+x} ]] || continue
+      path=$real${inodes[$out]:+/${inodes[$out]}}
+    fi
+    [[ -e $path ]] || continue
+    rel=${path#"$real"} rel=${rel#/}
+    shown=""
+    if [[ $rw == true && -d $path ]]; then
+      shown="can write to the directory"
+    elif [[ $rw == true ]]; then
+      oid=""
+      [[ ! -f $path ]] || oid=$(g hash-object --no-filters -- "$path" 2>/dev/null) || oid=""
+      [[ -n $oid && ${known["$rel"]:-} == *" $oid "* ]] || shown="can write to a file whose content is not from Git,"
+    else
+      while IFS= read -r -d '' file; do
+        file=${file#"$real"/}
+        [[ -z ${known["$file"]:-} ]] || continue
+        shown="uses a file that is not in Git," rel=$file
+        break
+      done < <(find "$path" ! -type d -print0 2>/dev/null || printf '%s\0' "$path")
+    fi
+    [[ -n $shown && -z ${listed["$id $rel"]:-} ]] || continue
+    listed["$id $rel"]=1
+    # As everywhere, a path can come from secrets.env.
+    [[ -z $secret ]] || rel="..."
+    printf -v rel %q "container.conf/$rel"
+    list+="${list:+; }container ${id:0:12} $shown $rel"
+  done <<<"$binds"
+  [[ -z $list ]] || printf '%s; a deployment would delete or replace it. Move the data out before you take anything down, see "Data in container.conf" in the README\n' "$list"
+}
+
+# sync_marker_commit STACK: the commit of a sync that was not confirmed, if there is one.
+sync_marker_commit() {
+  local marker=$STATE_DIR/inflight/$1 c=""
+  [[ ! -L $marker && -f $marker ]] || return 0
+  { IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' c; } <"$marker" || return 0
+  [[ ! $c =~ ^[0-9a-f]{40,64}$ ]] || echo "$c"
+}
+
 # stack_mounts STACK: the volumes and bind mounts as compose resolves them for this
 # deployment, one "kind<TAB>service<TAB>volume name or path<TAB>path in the
-# container<TAB>name of the volume in the file<TAB>directory in the volume" a line,
+# container<TAB>name of the volume in the file<TAB>directory in the volume" a line, for a
+# bind mount that is read-only "ro" instead of the name,
 # escaped as by jq's @tsv. Asked with the same call as the deployment, so that nothing
 # can differ. In its output, compose writes a dollar sign as two.
 # "secrets" is the caller's, as for dc.
@@ -1003,7 +1183,7 @@ stack_mounts() {
   out=$(dc "$1" config --format json 2>/dev/null) || return 1
   jq -r '(.volumes // {}) as $v | [
     .services // {} | to_entries[] | .key as $s | .value.volumes // [] | .[] |
-    if .type == "bind" then ["bind", $s, .source, .target]
+    if .type == "bind" then ["bind", $s, .source, .target, if .read_only then "ro" else empty end]
     elif .type == "volume" and $v[.source // ""] then
       [if $v[.source].external then "external" else "volume" end, $s, $v[.source].name, .target, .source,
         .volume.subpath // ""]
@@ -1509,7 +1689,7 @@ not_running() {
 # "secrets" is the caller's, as for dc; with it, names and paths are not shown.
 data_problem() {
   local stack=$1 name dir mounts from added out kind service value target key subpath shown project list="" absent="" token
-  local stored storages="" unknown="" places="" void=""
+  local stored storages="" unknown="" places="" void="" path
   local -A owner=()
   name=$(project_name "$stack")
   dir=$(stack_dir "$stack")
@@ -1566,11 +1746,32 @@ data_problem() {
     [[ -z $secrets ]] || shown=""
     printf -v value %b "$value"
     if [[ $kind == bind ]]; then
-      # Files from Git and sockets hold no data. Compose keeps a ".." in an absolute path.
-      [[ $(realpath -m -s -- "$value") != "$(realpath -m -s -- "$dir")/container.conf/"* && ! -S $value ]] || continue
+      [[ ! -S $value ]] || continue
       shown="bind mount of service $service$shown"
+      path=$value
     else
       shown="volume $key of service $service$shown"
+      # A volume can be a directory of the host, too.
+      path=""
+      if [[ -n $from && -n ${owner[$value]+x} ]]; then
+        path=$(docker_clean volume inspect --format '{{json .}}' "$value" </dev/null 2>/dev/null | volume_path && printf x) || path=x
+        path=${path%x}
+        [[ -z $path ]] || printf -v path '%s/%b' "$path" "$subpath"
+      fi
+    fi
+    # Where links lead to, as docker does, also if the sync has removed the end of them.
+    if [[ -n $path && $(realpath -m -- "$path")/ == "$(realpath -m -- "$dir")/container.conf/"* ]]; then
+      # Files from Git hold no data, and after the sync nothing else is there. Compose
+      # would create the rest as an empty directory, and data copied there would not stay,
+      # also not in a directory from Git.
+      if [[ -n $from && ! -e $path ]]; then
+        echo "moved here from host $from, but this is not in Git: $shown; container.conf/ is only for files from Git, use another directory for data"
+        return 0
+      elif [[ -n $from && -d $path && ! ($kind == bind && $key == ro) ]]; then
+        echo "moved here from host $from, but this is a directory from Git that is not mounted read-only: $shown; container.conf/ is only for files from Git, use another directory for data"
+        return 0
+      fi
+      [[ $kind != bind ]] || continue
     fi
     if [[ $kind == volume && -n ${owner[$value]+x} ]]; then
       out=${owner[$value]}
@@ -1785,6 +1986,12 @@ deploy_stack() {
   other=$(same_project "$stack")
   if [[ -n $other ]]; then
     fail_stack "$stack" invalid "$commit" "nothing restarted: stack $other has the same compose project name, rename one of them"
+    return 0
+  fi
+  # Before anything is written, also before the files of an interrupted sync come back.
+  out=$(data_in_conf "$stack")
+  if [[ -n $out ]]; then
+    fail_stack "$stack" invalid "$commit" "no files changed, nothing restarted: $out"
     return 0
   fi
   if ! sync_stack_files "$stack"; then
@@ -2350,7 +2557,7 @@ cmd_run() {
 }
 
 cmd_dry_run() {
-  local s act lines other from
+  local s act lines other from out rc=0
   need_repo
   lines=$(plan)
   while IFS=$'\t' read -r s act; do
@@ -2362,6 +2569,9 @@ cmd_dry_run() {
           echo "$s: would not deploy ($act), $PRODUCTION_HINT"
         elif [[ -n $other ]]; then
           echo "$s: would not deploy ($act), stack $other has the same compose project name, rename one of them"
+        elif out=$(dry_run_data "$s") && [[ -n $out ]]; then
+          echo "$s: would not deploy ($act), $out"
+          rc=1
         else
           from=$(moved_from "$s")
           echo "$s: would deploy ($act)${from:+, but if it has data, only once that is confirmed: moved here from host ${from%% *}}"
@@ -2372,6 +2582,18 @@ cmd_dry_run() {
       *) echo "$s: unchanged" ;;
     esac
   done <<<"$lines"
+  return "$rc"
+}
+
+# dry_run_data STACK: data_in_conf, if this is the daemon that "run" would use.
+dry_run_data() {
+  local out
+  [[ -d $(stack_dir "$1")/container.conf ]] || return 0
+  if ! out=$(check_local_daemon 2>&1); then
+    echo "${out#gitmops: }"
+    return 0
+  fi
+  data_in_conf "$1"
 }
 
 cmd_status() {

@@ -129,9 +129,8 @@ start of [Move a stack to another host](#move-a-stack-to-another-host).
    directory. `adopt` does not check this.
    `docker inspect -f '{{json .Mounts}}' <container>` shows which directories are in
    use. Without `-f` it also prints passwords. If a stack was started in `container.conf/`,
-   `./data` is `container.conf/data`, and a deployment would delete it. Take such a stack
-   down with its project name, move the data of every relative bind mount and check that
-   it is complete.
+   `./data` is `container.conf/data`. gitmops refuses to deploy such a stack: move the
+   data as in [Data in container.conf](#data-in-containerconf).
 
    If the project name of a stack is not the stack name without dots, gitmops refuses to
    deploy the next change, and named volumes would be empty under the new name. Take such
@@ -487,6 +486,60 @@ label, or containers of the stack started with another `--project-directory` and
 project name.
 Everything in `container.conf/` on the host that is not in the repository is
 deleted by a deployment, and `.env` is replaced by the one from the repository.
+
+### Data in container.conf
+
+`container.conf/` belongs to Git: a deployment makes it the same as in the repository
+and deletes the rest. So never keep data of a container there. It belongs in
+`$STACK_ROOT/<stack>/data/` or a named volume. This happens by accident if Compose was
+started inside `container.conf/`: then `./data` is `container.conf/data`.
+
+Before it writes any file, gitmops looks at the mounts of all containers on the host,
+running or stopped, whoever started them. The Compose files do not matter for this. It
+refuses the deployment, and `dry-run` says so as well, if a container
+
+- may write to a directory in `container.conf/`, even an empty one or one from Git: it can
+  create a file there at any moment;
+- may write to a file there whose content is not from Git;
+- only reads something there that is not in Git.
+
+The stack becomes `invalid`. No file is changed and no container is stopped. A file from
+Git, such as `./container.conf/app.conf`, can be mounted as always. Mount a directory from
+Git read-only, with `:ro`.
+
+If a deployment is refused, the message names the containers:
+
+1. Look at `docker inspect -f '{{json .Mounts}}' <container>`. `Source` is the path on
+   the host.
+2. Stop these containers with `docker stop`, but do not remove them yet. gitmops only
+   knows from the containers that something is in use. Once they are gone, the next
+   deployment deletes what is still in `container.conf/`.
+3. Move the data to where the Compose files in the repository expect it, usually
+   `$STACK_ROOT/<stack>/data/`, and check that it is complete. For a directory with files
+   from Git, commit `:ro` instead, and commit files that are missing in the repository.
+4. While the containers still exist, write down their project name and their volumes, as
+   in step 3 of [Move a stack to another host](#move-a-stack-to-another-host). They are
+   stopped now, so use `docker compose ls --all`. If the project name is not the stack
+   name without dots, the stack would start with new and empty volumes.
+5. Remove the containers, with `docker compose -p <project> down` or `docker rm`. Copy
+   the volumes that get another name as in [Named volumes](#named-volumes), and those
+   without a name as in [Volumes without a name](#volumes-without-a-name).
+6. Run `gitmops run`. During the [first run](#first-run), go on with step 1 there instead.
+
+The copy that gitmops makes of `container.conf/` before each deployment does not replace
+this: files copied while a container writes to them can be damaged, and only the last few
+copies are kept.
+
+gitmops does not see containers of another Docker daemon or of Podman, and it does not
+count a container that mounts a directory above `container.conf/`, such as the whole of
+`$STACK_ROOT`.
+
+A stack that was moved here is also refused if its Compose files keep data in
+`container.conf/`. gitmops can only tell after it has copied the files from Git. So data
+that you have put there by hand is gone from its place for a moment, until gitmops puts
+the files back from the copy it made before. If gitmops is killed in between, the data
+stays away until the next run, which puts it back first. A running container that gitmops
+does not see, as above, can find its files missing or inconsistent meanwhile.
 
 ### Secrets
 

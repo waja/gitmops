@@ -116,6 +116,7 @@ removes it.
 | Step that fails | Status | Host |
 | --- | --- | --- |
 | no `production.yml` in the repo, two stacks with the same project name, `config`, a variable that is not set, existing containers under another project name or from another directory | `invalid` | previous files*, nothing restarted |
+| a container keeps data in `container.conf/`, or Docker cannot tell | `invalid`, or `sync_failed` if that began during the backup | nothing changed, nothing restarted |
 | copying the files or a link | `sync_failed` | previous files*, nothing restarted |
 | `pull` | `pull_failed` | previous files*, nothing restarted |
 | data in volumes without a name, found only once the containers were stopped | `invalid` | previous files*, the old containers were stopped and started again. If that fails: `failed`, without `failed_tree`, and the next run tries it again |

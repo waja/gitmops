@@ -483,7 +483,12 @@ late_write() {
   run gm run
   [ "$status" -eq 1 ]
   [[ $output == *"stopped for a check: cannot look at the containers it already has"* ]]
-  [ "$(stops)" = "stop start" ]
+  # without knowing the mounts the old files are not put back either, the next run does it
+  [ "$(stops)" = stop ]
+  [ "$(field app status)" = failed ]
+  rm "$DOCKER_MOCK_DIR/hook" "$DOCKER_MOCK_DIR/-.inspect"
+  run gm run
+  [[ $(stops) == "stop start"* ]]
 }
 
 @test "old containers that do not start again are a failure, and tried again" {
@@ -599,6 +604,21 @@ killed_after_stop() {
   [[ $output == *"docker start abc" ]]
   [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = old ]
   [ -z "$(stops)" ]
+}
+
+@test "the old files of a stack that has left the repo do not replace data in container.conf" {
+  killed_after_stop
+  git -C "$WORK" rm -rq hosts/host01/app
+  commit_push removed
+  mkdir "$STACK_ROOT/app/container.conf/data"
+  echo precious >"$STACK_ROOT/app/container.conf/data/db"
+  container "{\"Type\": \"bind\", \"Source\": \"$STACK_ROOT/app/container.conf/data\", \"Destination\": \"/db\"}"
+  run gm run
+  echo "$output"
+  [[ $output == *"not restoring the files of stack app: container "*"container.conf/data;"* ]]
+  [ "$(cat "$STACK_ROOT/app/container.conf/data/db")" = precious ]
+  [ "$(cat "$STACK_ROOT/app/container.conf/docker-compose.yml")" = new ]
+  [ -e "$STATE_DIR/inflight/app" ]
 }
 
 @test "a stack that was gone does not start its old containers again, even if its files came back late" {

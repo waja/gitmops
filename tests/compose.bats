@@ -280,7 +280,7 @@ volumes: {vol: {driver_opts: {o: "password=${DB_PASSWORD}"}}}'
   git -C "$WORK" mv hosts/host01/app hosts/host02/app
   add_stack other 'services: {a: {image: "o:1"}}'
   # shellcheck disable=SC2016 # for compose
-  echo 'services: {a: {image: "app:1", volumes: ["vol:/data", "./data/${VOL}:/d", "./container.conf/x:/x"]}}
+  echo 'services: {a: {image: "app:1", volumes: ["vol:/data", "./data/${VOL}:/d", "./container.conf/production.yml:/x"]}}
 volumes: {vol: {name: "v_${VOL:-default}"}}' >"$WORK/hosts/host02/app/container.conf/docker-compose.yml"
   commit_push "app on host02"
   gm run

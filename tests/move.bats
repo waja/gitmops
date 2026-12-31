@@ -378,8 +378,54 @@ socket.socket(socket.AF_UNIX).bind(sys.argv[1])
 PY
   jq -n --arg d "$STACK_ROOT/app" '{services: {web: {volumes: [
     {type: "bind", source: "\($d)/s", target: "/s"},
-    {type: "bind", source: "\($d)/container.conf/web.conf", target: "/c"}, {type: "tmpfs", target: "/t"}]}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+    {type: "bind", source: "\($d)/container.conf/production.yml", target: "/c"}, {type: "tmpfs", target: "/t"}]}}}' >"$DOCKER_MOCK_DIR/app.config-json.out"
   runs
+}
+
+@test "a moved stack does not start with a directory in container.conf that is not in Git" {
+  moved
+  mounts app_db "$STACK_ROOT/app/container.conf/data"
+  refused "moved here from host host02, but this is not in Git: bind mount of service web ($STACK_ROOT/app/container.conf/data on /data);"
+  echo A=b >"$STACK_ROOT/app/secrets.env"
+  refused "but this is not in Git: bind mount of service web;"
+}
+
+@test "a moved stack does not start with a directory from Git that it may write to" {
+  add_stack app v1
+  mkdir "$WORK/hosts/host01/app/container.conf/data"
+  : >"$WORK/hosts/host01/app/container.conf/data/.gitkeep"
+  moved
+  # copied here before the first run
+  mkdir -p "$STACK_ROOT/app/container.conf/data"
+  echo precious >"$STACK_ROOT/app/container.conf/data/db"
+  mounts app_db "$STACK_ROOT/app/container.conf/data"
+  refused "but this is a directory from Git that is not mounted read-only: bind mount of service web ($STACK_ROOT/app/container.conf/data on /data);"
+  [ "$(cat "$STACK_ROOT/app/container.conf/data/db")" = precious ]
+  # only read, it is configuration
+  jq '.services.web.volumes |= [.[1] + {read_only: true}]' "$DOCKER_MOCK_DIR/app.config-json.out" >"$T/config"
+  cp "$T/config" "$DOCKER_MOCK_DIR/app.config-json.out"
+  runs
+}
+
+@test "a moved stack does not start with container.conf as its data, by any way there" {
+  moved
+  conf=$STACK_ROOT/app/container.conf
+  mkdir -p "$conf/data"
+  echo precious >"$conf/data/db"
+  ln -s container.conf/data "$STACK_ROOT/app/link"
+  ln -s "$conf" "$T/conf"
+  for path in "$conf" "$conf/" "$STACK_ROOT/app/link" "$T/conf" "$T/conf/data"; do
+    mounts app_db "$path"
+    refused "moved here from host host02, but this is "
+    [[ $output == *"container.conf/ is only for files from Git"* && $output != *"confirm with"* ]]
+    [ "$(cat "$conf/data/db")" = precious ]
+  done
+  # a volume that is a directory of the host
+  mounts
+  jq -n --arg d "$conf/data" '{Name: "app_db", Driver: "local", Options: {type: "none", o: "bind", device: $d}}' \
+    >"$DOCKER_MOCK_DIR/-.volume-inspect.out"
+  refused "but this is not in Git: volume db of service web"
+  [ "$(cat "$conf/data/db")" = precious ]
 }
 
 @test "a path that leaves container.conf again is no file from Git" {

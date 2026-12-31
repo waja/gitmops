@@ -82,6 +82,16 @@ host paths, publish ports and run privileged containers. Therefore:
   backups and the lock file are private to the owner: the lock file must not be
   openable by others, because anyone who can open it could hold the lock and
   block runs. See `docs/state.md`.
+- File sync makes `container.conf/` the same as in Git, so data of a container in there
+  would be lost. gitmops looks at the mounts of all containers before it writes, and again
+  right before `rsync`, also when it puts old files back. It refuses if a container may
+  write to a directory there, or if a file in use is not from Git. In the moment between
+  the last look and `rsync`, a container that is only just being created is not seen, and
+  neither is a change to a single file from Git that a container may write to. Mount such
+  files read-only. For a moved stack, gitmops reads the mounts from the Compose files only
+  after the sync: if it refuses then, files in `container.conf/` that are not from Git were
+  away until it has put them back, after an interruption until the next run. See "Data in
+  container.conf" in the README.
 - File sync writes with `rsync --delete`, so it refuses a symlinked
   `STATE_DIR`, `STATE_DIR/backups`, `STATE_DIR/backups/<stack>`, stack
   directory or `container.conf`.

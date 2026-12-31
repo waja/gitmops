@@ -245,7 +245,7 @@ warn_unset() {
   run gm run
   [ "$status" -eq 1 ]
   [ "$(grep -c secrets.env "$DOCKER_LOG")" -eq 1 ]
-  [[ $(tail -n 1 "$DOCKER_LOG") == *"--env-file /dev/null config"* ]]
+  [[ $(grep ' compose ' "$DOCKER_LOG" | tail -n 1) == *"--env-file /dev/null config"* ]]
 }
 
 @test "a variable that is not set makes the stack invalid, nothing is restarted" {
@@ -473,7 +473,8 @@ EOF
 @test "nothing is restarted when the running containers cannot be listed" {
   deployed app
   change app v2
-  docker_script - ps 1 0
+  # the first two are for the mounts, before the files are written
+  docker_script - ps 0 0 1 0
   run gm run
   [ "$status" -eq 1 ]
   [[ $output == *"nothing restarted: cannot list the containers on this host"* ]]
@@ -840,7 +841,7 @@ if flock -n "$STATE_DIR/gitmops.lock" true; then echo free; else echo held; fi >
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   gm run
-  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 18 held" ]
+  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 20 held" ]
   flock -n "$STATE_DIR/gitmops.lock" true
 }
 
@@ -998,14 +999,15 @@ EOF
   [ -z "$(calls app)" ]
 }
 
-@test "dry-run never calls docker" {
+@test "dry-run changes nothing and only reads from docker" {
   deployed app
   change app v2
   git -C "$STATE_DIR/repo" pull -q
-  before=$(snapshot)
+  before=$(snapshot | grep -v "^$DOCKER_LOG ")
   gm dry-run
-  [ "$(snapshot)" = "$before" ]
-  [ ! -s "$DOCKER_LOG" ]
+  [ "$(snapshot | grep -v "^$DOCKER_LOG ")" = "$before" ]
+  [ -s "$DOCKER_LOG" ]
+  [ -z "$(grep -vE '^- (context inspect|ps -a|inspect) ' "$DOCKER_LOG")" ]
 }
 
 @test "dry-run shows a clash of project names" {
