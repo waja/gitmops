@@ -39,6 +39,54 @@ not_adopted() {
   [ ! -e "$STATE_DIR/state/app.json" ]
 }
 
+# by_hand STACK [STATE_JSON [IMAGE [RESTART]]]: someone has copied the files of the repo and
+# started the stack, by default its only container (service web) runs
+by_hand() {
+  local state=${2:-'{"Status": "running"}'}
+  gmfn sync_repo
+  mkdir -p "$STACK_ROOT/$1/container.conf"
+  cp "$WORK/hosts/host01/$1/container.conf/"* "$STACK_ROOT/$1/container.conf/"
+  echo '{"services": {"web": {"image": "web:1"}, "off": {"image": "off:1", "deploy": {"replicas": 0}}}}' >"$DOCKER_MOCK_DIR/$1.config-json.out"
+  echo "abc $1 $STACK_ROOT/$1" >"$DOCKER_MOCK_DIR/-.ps-id.out"
+  echo "{\"service\": \"web\", \"oneoff\": \"False\", \"mounts\": [], \"image\": \"${3:-web:1}\", \"state\": $state, \"restart\": \"${4:-unless-stopped}\"}" >"$DOCKER_MOCK_DIR/-.inspect.out"
+}
+
+# failed_twice STACK: v2 has failed and v3 was invalid, so there is no marker any more,
+# and the repo is back on v2
+failed_twice() {
+  add_stack "$1" v2
+  commit_push "$1 v2"
+  docker_script "$1" up 1
+  run gm run
+  add_stack "$1" v3
+  commit_push "$1 v3"
+  docker_script "$1" config 1
+  run gm run
+  [ "$(field "$1" status)" = invalid ]
+  add_stack "$1" v2
+  commit_push "$1 v2 again"
+  rm "$DOCKER_MOCK_DIR/$1.config" "$DOCKER_MOCK_DIR/$1.up"
+  gm run
+  [ "$(field "$1" status)" = failed ]
+  [ ! -e "$STATE_DIR/inflight/$1" ]
+}
+
+# state_of STACK
+state_of() { cat "$STATE_DIR/state/$1.json"; }
+
+# both_failed: a and b have failed, neither has a marker
+both_failed() {
+  add_stack a v1
+  add_stack b v1
+  commit_push v1
+  gm run
+  failed_twice a
+  failed_twice b
+}
+
+# plugin: what the monitoring says
+plugin() { "$BATS_TEST_DIRNAME/../bin/check_gitmops" -d "$STATE_DIR"; }
+
 # confirm: run the command from the last message
 confirm() {
   local cmd
@@ -183,7 +231,9 @@ confirm() {
   container "$(unnamed "$V1" /db)"
   add_stack app v2
   commit_push v2
-  run gm adopt
+  by_hand app
+  run gm adopt app
+  [ "$status" -eq 0 ]
   [[ $output == *"adopted app"* ]]
   : >"$DOCKER_LOG"
   gm run
@@ -233,4 +283,207 @@ confirm() {
   commit_push v2
   gm run
   [ "$(field app status)" = ok ]
+}
+
+# ---- one stack repaired by hand, others with a problem ---------------------
+
+@test "adopting a repaired stack leaves the failure of another one alone, in either order" {
+  for pair in "a b" "b a"; do
+    read -r broken repaired <<<"$pair"
+    rm -rf "${STATE_DIR:?}" "${STACK_ROOT:?}"/*
+    git -C "$WORK" rm -rq --ignore-unmatch hosts
+    both_failed
+    before=$(state_of "$broken")
+    by_hand "$repaired"
+    run gm adopt "$repaired"
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [ "$output" = "adopted $repaired" ]
+    [ "$(field "$repaired" status)" = ok ]
+    [ "$(field "$repaired" failed_tree)" = none ]
+    [ "$(state_of "$broken")" = "$before" ]
+    # nor does a run or an adopt for all of them
+    gm run
+    run gm adopt
+    [[ $output == *"skipped $broken, gitmops knows it already and its status failed is kept"* ]]
+    [ "$(state_of "$broken")" = "$before" ]
+    [ "$(field "$repaired" status)" = ok ]
+    run plugin
+    [ "$status" -eq 2 ]
+    [[ $output == *"$broken"* ]]
+  done
+}
+
+@test "adopt without a name keeps every status that is not ok, and a version that waits" {
+  add_stack app v1
+  commit_push v1
+  gm run
+  add_stack app v2
+  commit_push v2
+  before=$(state_of app)
+  run gm adopt
+  [[ $output == *"skipped app, gitmops knows it already and its status ok is kept"* ]]
+  [ "$(state_of app)" = "$before" ]
+  for how in pull config sync; do
+    if [ "$how" = sync ]; then
+      rm "$STACK_ROOT/app/docker-compose.yml" && mkdir "$STACK_ROOT/app/docker-compose.yml"
+    else
+      docker_script app "$how" 1
+    fi
+    run gm run
+    [ "$status" -eq 1 ]
+    before=$(state_of app)
+    [ "$(field app status)" != ok ]
+    run gm adopt
+    [ "$status" -eq 0 ]
+    [[ $output != *"adopted app"* ]]
+    [ "$(state_of app)" = "$before" ]
+    rm -f "$DOCKER_MOCK_DIR/app.$how"
+  done
+}
+
+@test "a stack repaired by hand is not adopted unless it runs as in the repo" {
+  both_failed
+  before=$(state_of b)
+  refused() {
+    run gm adopt b
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ $output == *"skipped b: $1"* ]]
+    [ "$(state_of b)" = "$before" ]
+  }
+  # the files that gitmops has put back
+  refused "its container.conf/ is not the version in the repository"
+  by_hand b
+  : >"$DOCKER_MOCK_DIR/-.ps-id.out"
+  refused "it has no containers that were started from its directory"
+  # the same project name, but another directory
+  by_hand b
+  echo "abc b /srv/elsewhere/b" >"$DOCKER_MOCK_DIR/-.ps-id.out"
+  refused "it has no containers that were started from its directory"
+  by_hand b '{"Status": "exited", "ExitCode": 1}'
+  refused "service web is exited"
+  # it was meant to go on
+  by_hand b '{"Status": "exited", "ExitCode": 0}'
+  refused "service web is exited"
+  by_hand b '{"Status": "restarting"}'
+  refused "service web is restarting"
+  by_hand b '{"Status": "running", "Health": {"Status": "unhealthy"}}'
+  refused "service web is unhealthy"
+  by_hand b '{"Status": "running", "Health": {"Status": "starting"}}'
+  refused "service web is starting"
+  by_hand b '{"Status": "running"}' web:0
+  refused "service web runs with another image"
+  # an image that compose has built has the name of project and service
+  by_hand b '{"Status": "running"}' nginx:1
+  echo '{"services": {"web": {"build": {"context": "."}}}}' >"$DOCKER_MOCK_DIR/b.config-json.out"
+  sed -i 's/^{/{"project": "old", /' "$DOCKER_MOCK_DIR/-.inspect.out"
+  refused "service web runs with another image"
+  sed 's/nginx:1/old-web/' "$DOCKER_MOCK_DIR/-.inspect.out" >"$T/inspect"
+  cp "$T/inspect" "$DOCKER_MOCK_DIR/-.inspect.out"
+  [ -z "$(secrets='' gmfn not_running b)" ]
+  by_hand b
+  echo '{"services": {"web": {"image": "web:1"}, "db": {"image": "db:1"}}}' >"$DOCKER_MOCK_DIR/b.config-json.out"
+  refused "service db has no container"
+  by_hand b
+  docker_script b config-json 1
+  refused "docker compose config fails"
+  rm "$DOCKER_MOCK_DIR/b.config-json"
+  docker_script - inspect 1
+  refused "cannot look at its containers on this host"
+  rm "$DOCKER_MOCK_DIR/-.inspect"
+  # started by hand under another project name
+  by_hand b '{"Status": "running", "Health": {"Status": "healthy"}}'
+  echo "abc old $STACK_ROOT/b/container.conf" >"$DOCKER_MOCK_DIR/-.ps-id.out"
+  gm adopt b
+  [ "$(field b status)" = ok ]
+  # no export of the comparison is left
+  [ -z "$(find "$STATE_DIR" -maxdepth 1 -name 'tmp.*')" ]
+}
+
+@test "a repaired stack can have a local .env if the repo has none" {
+  both_failed
+  by_hand b
+  echo TAG=1 >"$STACK_ROOT/b/.env"
+  gm adopt b
+  [ "$(field b status)" = ok ]
+}
+
+@test "a repaired stack is adopted even if compose words its warnings in another way" {
+  both_failed
+  by_hand b
+  echo 'warning: PW is empty' >"$DOCKER_MOCK_DIR/stdin.err"
+  gm adopt b
+  [ "$(field b status)" = ok ]
+}
+
+@test "a container that was meant to end does not stop the adoption" {
+  both_failed
+  by_hand b '{"Status": "exited", "ExitCode": 0}' web:1 no
+  gm adopt b
+  [ "$(field b status)" = ok ]
+}
+
+@test "adopt with a name that does not fit changes nothing" {
+  both_failed
+  before=$(cat "$STATE_DIR"/state/[ab].json)
+  add_stack new v1
+  commit_push new
+  run gm adopt nope
+  [ "$status" -ne 0 ]
+  [[ $output == *"stack nope is not in the repository for this host"* ]]
+  run gm adopt new
+  [ "$status" -ne 0 ]
+  [[ $output == *"stack new is not present in $STACK_ROOT"* ]]
+  run gm adopt ""
+  [ "$status" -eq 2 ]
+  run gm adopt a b
+  [ "$status" -eq 2 ]
+  [ "$(cat "$STATE_DIR"/state/[ab].json)" = "$before" ]
+  [ ! -e "$STATE_DIR/state/new.json" ]
+}
+
+@test "adopting one stack does not make the last complete run look fresh" {
+  both_failed
+  jq '.last_ok = "2026-01-01T00:00:00Z"' "$STATE_DIR/state/_repo.json" >"$T/r.json"
+  mv "$T/r.json" "$STATE_DIR/state/_repo.json"
+  by_hand b
+  gm adopt b
+  [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
+}
+
+@test "the damaged state file of one stack is neither replaced nor in the way of another" {
+  both_failed
+  echo '{"stack": "a", "sta' >"$STATE_DIR/state/a.json"
+  by_hand b
+  gm adopt b
+  [ "$(field b status)" = ok ]
+  run gm adopt
+  [ "$status" -ne 0 ]
+  [ "$(state_of a)" = '{"stack": "a", "sta' ]
+  # a file without a status, but with a failure, counts as known
+  echo '{"stack": "a", "failed_tree": "x"}' >"$STATE_DIR/state/a.json"
+  run gm adopt
+  [[ $output == *"skipped a, gitmops knows it already and its status unknown is kept"* ]]
+  [ "$(state_of a)" = '{"stack": "a", "failed_tree": "x"}' ]
+}
+
+@test "a repair can be repeated: an adopt that was refused or killed leaves the failure" {
+  both_failed
+  before=$(state_of b)
+  by_hand b '{"Status": "restarting"}'
+  run gm adopt b
+  [ "$status" -eq 1 ]
+  by_hand b
+  # shellcheck disable=SC2016 # for the hook
+  printf '#!/usr/bin/env bash\n[[ $2 != inspect ]] || pkill -9 -f "%s"\n' "$T/gitmops.conf" >"$DOCKER_MOCK_DIR/hook"
+  chmod +x "$DOCKER_MOCK_DIR/hook"
+  run gm adopt b
+  [ "$status" -eq 137 ]
+  rm "$DOCKER_MOCK_DIR/hook"
+  [ "$(state_of b)" = "$before" ]
+  gm adopt b
+  [ "$(field b status)" = ok ]
+  gm adopt b
+  [ "$(field b status)" = ok ]
 }

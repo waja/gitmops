@@ -71,10 +71,12 @@ the containers of a stack have before gitmops takes it over. A successful deploy
 - Set right before `down`, removed only by a successful deployment or by `adopt`.
   While it is set, `adopt` skips the stack, unless its status is `failed` or
   `rolled_back` and the tree in Git is the `failed_tree`: that one `run` would not
-  deploy, so `adopt` can tell that it was repaired by hand. Without it (and
-  without a marker in `inflight/`) `adopt` records any status as `ok`, and `run`
+  deploy, so `adopt <stack>` can tell that it was repaired by hand. After `adopt`, `run`
   does not deploy that tree any more. `adopt` only looks at stacks that are in the repo and have a
   directory on the host.
+- Without a name, `adopt` changes no stack that gitmops knows already, unless its status
+  is `ok` or `orphan` and the tree in Git is the deployed `tree`. With a name it only
+  changes that stack, if its files are those in Git and its services run.
 - While it is set, the stack may be down. So the next run deploys it even if the
   tree in Git is the deployed `tree` again, but never the `failed_tree`.
 - It also covers a run that was killed in the middle, and later attempts that end
@@ -136,7 +138,7 @@ Other stacks are not deployed then, and `last_ok` stays, so monitoring notices.
 | `status` | `ok` or `fetch_failed` |
 | `head` | HEAD of the local clone |
 | `time` | the last attempt, successful or not |
-| `last_ok` | the last successful `run`, or `adopt` that skipped no stack for an unconfirmed or interrupted deployment or for its volumes without a name |
+| `last_ok` | the last successful `run`, or `adopt` that skipped no stack for an unconfirmed or interrupted deployment or for its volumes without a name, or because of its status. `adopt <stack>` does not set it |
 
 `last_ok` is set at the end of a run in which every attempted deployment
 succeeded, also if there was nothing to deploy. A run that fails to fetch, aborts

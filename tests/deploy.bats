@@ -95,10 +95,19 @@ HOOK
   [ -e "$STACK_ROOT/app/container.conf/production.yml" ]
   run gm dry-run
   [[ $output == *"app: would not deploy (changed)"*"commit an empty file"* ]]
+  run gm adopt app
+  [ "$status" -eq 1 ]
+  [[ $output == *"skipped app: "*"commit an empty file"* ]]
+  # one that gitmops does not know yet is only warned about
+  mkdir "$STACK_ROOT/web"
+  add_stack web v1
+  rm "$WORK/hosts/host01/web/container.conf/production.yml"
+  commit_push "web without production.yml"
   run gm adopt
   [ "$status" -eq 0 ]
-  [[ $output == *"warning: stack app: "*"commit an empty file"* ]]
+  [[ $output == *"warning: stack web: "*"commit an empty file"* ]]
   add_stack app v1
+  add_stack web v1
   commit_push "empty production.yml"
   gm run
   [ "$(field app status)" = ok ]
@@ -972,9 +981,16 @@ EOF
   [ "$(field app status)" = failed ]
   [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
   rm "$STATE_DIR/inflight/app"
+  # without a name adopt cannot know that app was repaired
+  gm adopt >/dev/null
+  [ "$(field app status)" = failed ]
+  [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
+  echo "abc app $STACK_ROOT/app" >"$DOCKER_MOCK_DIR/-.ps-id.out"
+  echo '{}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  gm adopt app >/dev/null
+  [ "$(field app status)" = ok ]
   # db is in the repo but not on the host: that is no problem to report
   gm adopt >/dev/null
-  [ "$(field app status)" = ok ]
   [ "$(field _repo last_ok)" != "2026-01-01T00:00:00Z" ]
   [ "$(field app failed_tree)" = none ]
   : >"$DOCKER_LOG"

@@ -104,7 +104,8 @@ ones have no effect yet.
 | `gitmops run` | fetch the repository, deploy changed and new stacks |
 | `gitmops dry-run` | show what `run` would do with the last fetched state, change nothing |
 | `gitmops status` | show the state of every stack |
-| `gitmops adopt` | fetch, then record stacks that exist on the host as deployed, restart nothing |
+| `gitmops adopt` | fetch, then record stacks that exist on the host as deployed, restart nothing; one that failed or has a new version waiting is left alone |
+| `gitmops adopt <stack>` | the same for one stack that you have repaired or started by hand, only if it runs |
 
 ### First run
 
@@ -113,8 +114,8 @@ start of [Move a stack to another host](#move-a-stack-to-another-host).
 
 1. For stacks that already run on the host, make sure that `container.conf/` is the
    same there and in the repository, and that the containers were started with these
-   files. `adopt` checks neither, and it fetches the repository first: do not merge
-   anything in between.
+   files. `adopt` without a name checks neither, and it fetches the repository first:
+   do not merge anything in between.
 
    While the stacks still run, and before you take any of them down below, write down the
    project name of every one from `docker compose ls`, and its volumes with the command
@@ -308,10 +309,10 @@ for Docker variables there too.
    repository has none for the stack.
 
    Then use the command from [Secrets](#secrets), with the stack name without dots for
-   `-p`, check the stack, and run `gitmops adopt`. It fetches the repository first and
-   records all stacks on the host as deployed, also one that failed before, without
-   looking whether it runs. So nothing may be merged in between, and `gitmops dry-run`
-   must list every other stack as `unchanged` or `orphan`. Repair the others first.
+   `-p`, check the stack, and run `gitmops adopt <stack>`. It fetches the repository
+   first and records only this stack as deployed, if `container.conf/` is the version in
+   Git and all its services run. It does not notice a container that was started before
+   the files changed, unless the image is another one.
 7. Run `gitmops run` on the old host. The stack is an `orphan` there now: delete its
    state file as described for removed stacks above. Enable the timers again if they were
    enabled before. Keep the old `data/` until you are sure that you do not need it.
@@ -431,8 +432,7 @@ gitmops cannot know if the files matter:
   `-v`, which would delete the volume. Copy the data as in
   [Named volumes](#named-volumes), with this host as source and destination. Start the
   stack again with the command from [Secrets](#secrets), check the data, and run
-  `gitmops adopt`. It records all stacks on the host as deployed, also one that failed
-  before, so check the others first. Delete the old volume only after that.
+  `gitmops adopt <stack>`. Delete the old volume only after that.
 
 Once gitmops has deployed or adopted a stack, it does not look any more.
 

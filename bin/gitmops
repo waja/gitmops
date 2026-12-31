@@ -28,7 +28,11 @@ Commands:
   run        fetch the repo and reconcile this host (default)
   status     show repo state and per-stack state
   dry-run    show what "run" would do, using the local clone; changes nothing
-  adopt      record the current repo state as deployed, restart nothing
+  adopt      record the current repo state as deployed, restart nothing; a stack
+             that failed or has a version waiting is left alone
+  adopt STACK
+             the same for one stack that was repaired or started by hand, only
+             if it runs
   pin [PROJECT...]
              after STATE_DIR was lost: check that every compose project in
              STACK_ROOT has its stack, and keep "run" on this commit until all
@@ -1082,17 +1086,14 @@ volume_storage() {
   fi
 }
 
-# unnamed_problem STACK [warn]: why the containers that this stack already has here rule
-# out that gitmops takes it over, nothing if they do not. After "down", "up" gives them new
-# and empty volumes for those without a name, so what they hold must be moved to one with a
-# name, or someone has to say that nobody needs it (a cache, for example): gitmops
-# cannot tell. An empty one has nothing to lose yet, with "warn" it is still mentioned.
-# Fails if docker does. "secrets" is the caller's, as for dc.
-unnamed_problem() {
-  local stack=$1 name dir out id project wd volume service target path shown token list="" found="" file
-  local -a ids=()
-  name=$(project_name "$stack")
-  dir=$(realpath -m -- "$(stack_dir "$stack")") || return 1
+# stack_containers STACK [own]: the IDs of the containers that this stack has here, also
+# under another project name if they were started from its directory. With "own" only those
+# from its directory. Fails if docker does.
+stack_containers() {
+  local name dir out id project wd
+  name=$(project_name "$1")
+  [[ ${2:-} != own ]] || name=""
+  dir=$(realpath -m -- "$(stack_dir "$1")") || return 1
   out=$(docker ps -a --no-trunc --filter label=com.docker.compose.project \
     --format '{{.ID}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.project.working_dir"}}' \
     </dev/null 2>/dev/null 9>&-) || return 1
@@ -1102,10 +1103,23 @@ unnamed_problem() {
     project=${wd%% *} wd=${wd#* }
     [[ -z $wd ]] || wd=$(realpath -m -- "$wd") || return 1
     if [[ $project == "$name" || $wd == "$dir" || $wd == "$dir/container.conf" ]]; then
-      ids+=("$id")
+      echo "$id"
     fi
   done <<<"$out"
-  ((${#ids[@]} > 0)) || return 0
+}
+
+# unnamed_problem STACK [warn]: why the containers that this stack already has here rule
+# out that gitmops takes it over, nothing if they do not. After "down", "up" gives them new
+# and empty volumes for those without a name, so what they hold must be moved to one with a
+# name, or someone has to say that nobody needs it (a cache, for example): gitmops
+# cannot tell. An empty one has nothing to lose yet, with "warn" it is still mentioned.
+# Fails if docker does. "secrets" is the caller's, as for dc.
+unnamed_problem() {
+  local stack=$1 out volume service target path shown token list="" found="" file
+  local -a ids=()
+  out=$(stack_containers "$stack") || return 1
+  [[ -n $out ]] || return 0
+  mapfile -t ids <<<"$out"
   out=$(docker inspect --format '{"service": {{json (index .Config.Labels "com.docker.compose.service")}},
     "oneoff": {{json (index .Config.Labels "com.docker.compose.oneoff")}}, "mounts": {{json .Mounts}}}' \
     "${ids[@]}" </dev/null 2>/dev/null 9>&-) || return 1
@@ -1135,6 +1149,69 @@ unnamed_problem() {
   [[ -d $STATE_DIR/unnamed ]] || mkdir -m 0700 "$STATE_DIR/unnamed"
   printf 'its containers have volumes without a name, a deployment would start with new and empty ones: %s; to keep the data, give them a name and copy it (see "Volumes without a name" in the README); if nobody needs it, confirm with: echo %s > %q\n' \
     "$list" "$token" "$STATE_DIR/unnamed/$stack"
+}
+
+# not_running STACK: why the version in the repo cannot count as deployed by hand, nothing
+# if it can: the files on the host are those of the repo, and every service has
+# containers with its image, which run and are not unhealthy. One that was meant to end
+# may have ended. "secrets" is the caller's, as for dc.
+not_running() {
+  local stack=$1 dir tmp out services
+  local -a ids=()
+  has_production "$stack" || {
+    echo "$PRODUCTION_HINT"
+    return 0
+  }
+  tmp=$(mktemp -d "$STATE_DIR/tmp.XXXXXX") || return 1
+  # The same comparison as for a sync, without the permissions.
+  if export_container_conf "HEAD:hosts/$HOST_NAME/$stack" "$tmp"; then
+    out=$(rsync -rlni --checksum --delete --safe-links \
+      "$tmp/container.conf/" "$(stack_dir "$stack")/container.conf/" 2>&1) || out="rsync failed"
+  else
+    out="no files"
+  fi
+  rm -rf -- "${tmp:?}"
+  if [[ -n $out ]]; then
+    echo "its container.conf/ is not the version in the repository"
+    return 0
+  fi
+  # Compose reads the .env next to container.conf/. With values from another file, an
+  # old image would count as that of the repo.
+  dir=$(stack_dir "$stack")
+  if [[ -e $dir/container.conf/.env && ! $dir/.env -ef $dir/container.conf/.env ]]; then
+    echo "its .env is not a link to container.conf/.env"
+    return 0
+  fi
+  services=$(dc "$stack" config --format json 2>/dev/null) || {
+    echo "docker compose config fails"
+    return 0
+  }
+  services=$(jq -c '[.services // {} | to_entries[] |
+    select((.value.deploy.replicas // .value.scale // 1) > 0) |
+    {name: .key, image: (.value.image // "" | gsub("[$][$]"; "$")), build: (.value.build != null)}]' <<<"$services") || return 1
+  # The project name alone could be that of the same stack in another directory.
+  out=$(stack_containers "$stack" own) || return 1
+  if [[ -z $out ]]; then
+    echo "it has no containers that were started from its directory"
+    return 0
+  fi
+  mapfile -t ids <<<"$out"
+  out=$(docker inspect --format '{"service": {{json (index .Config.Labels "com.docker.compose.service")}},
+    "oneoff": {{json (index .Config.Labels "com.docker.compose.oneoff")}}, "image": {{json .Config.Image}},
+    "project": {{json (index .Config.Labels "com.docker.compose.project")}}, "state": {{json .State}}, "restart": {{json .HostConfig.RestartPolicy.Name}}}' \
+    "${ids[@]}" </dev/null 2>/dev/null 9>&-) || return 1
+  jq -rn --argjson services "$services" '[inputs | select(.oneoff != "True")] as $all |
+    [$services[] | . as $s | [$all[] | select(.service == $s.name)] as $c |
+      if $c == [] then "service \($s.name) has no container"
+      else $c[] |
+        # Without a name, compose calls a built image after project and service.
+        (if $s.image != "" then [$s.image] elif $s.build then [.project + ("-", "_") + $s.name] else [.image] end) as $images |
+        if IN(.image; $images[]) | not then "service \($s.name) runs with another image"
+        elif .state.Status == "exited" and .state.ExitCode == 0 and (.restart // "no" | IN("", "no")) then empty
+        elif .state.Status != "running" then "service \($s.name) is \(.state.Status)"
+        elif (.state.Health.Status // "none" | IN("none", "healthy")) then empty
+        else "service \($s.name) is \(.state.Health.Status)" end
+      end] | unique | join(", ")' <<<"$out"
 }
 
 # data_problem STACK TREE: why a stack that is new on this host must not start with
@@ -1931,9 +2008,12 @@ cmd_status() {
   fi
 }
 
-# Record the repo's current state as deployed for stacks that exist locally.
+# cmd_adopt [STACK]: record the repo's current state as deployed for stacks that exist
+# locally. Without a name only for those that gitmops does not know yet, or that have
+# nothing waiting: it cannot tell which one of the others was repaired by hand, and
+# "ok" would hide that they are not. With a name only for that one, if it runs.
 cmd_adopt() {
-  local s tree commit listing st out secrets checked="" skipped=0
+  local only=${1:-} s tree commit listing st out secrets checked="" skipped=0
   acquire_lock || die "another gitmops run is active"
   if pinned; then
     use_pin
@@ -1943,12 +2023,17 @@ cmd_adopt() {
   fi
   commit=$(g rev-parse HEAD)
   listing=$(repo_stacks)
+  if [[ -n $only ]]; then
+    [[ $'\n'$listing$'\n' == *$'\n'"$only"$'\n'* ]] || die "stack $only is not in the repository for this host"
+    [[ -d $(stack_dir "$only") ]] || die "stack $only is not present in $STACK_ROOT"
+    listing=$only
+  fi
   while IFS= read -r s; do
     [[ -n $s ]] || continue
     if [[ -e $STATE_DIR/inflight/$s || -L $STATE_DIR/inflight/$s ]]; then
       # Its files may be half written: recording them as deployed would hide that.
       log "warning: stack=$s not adopted, its last file sync was not confirmed"
-      echo "gitmops: skipped $s, its last file sync was not confirmed; check $(stack_dir "$s")/container.conf, then remove $STATE_DIR/inflight/$s and adopt again" >&2
+      echo "gitmops: skipped $s, its last file sync was not confirmed; check $(stack_dir "$s")/container.conf, then remove $STATE_DIR/inflight/$s and run: gitmops adopt $s" >&2
       skipped=$((skipped + 1))
       continue
     fi
@@ -1962,15 +2047,32 @@ cmd_adopt() {
       log "warning: stack=$s not adopted, it was taken down and not started again"
       echo "gitmops: skipped $s, it was taken down and not started again; 'gitmops run' deploys it, unless this very tree failed before" >&2
       skipped=$((skipped + 1))
+    elif [[ -z $only && -n $st$(state_get "$s" tree)$(state_get "$s" failed_tree) ]] &&
+      ! [[ ($st == ok || $st == orphan) && $(state_get "$s" tree) == "$tree" ]]; then
+      log "warning: stack=$s not adopted, its status ${st:-unknown} is kept"
+      echo "gitmops: skipped $s, gitmops knows it already and its status ${st:-unknown} is kept; if you have repaired or started it by hand: gitmops adopt $s" >&2
+      skipped=$((skipped + 1))
     elif [[ -d $(stack_dir "$s") ]]; then
+      secrets=""
+      [[ ! -e $(stack_dir "$s")/secrets.env ]] || secrets=1
+      if [[ -n $only ]]; then
+        command -v rsync >/dev/null 2>&1 || die "missing required tool: rsync"
+        [[ -n $checked ]] || check_local_daemon
+        checked=1
+        out=$(not_running "$s") || out="cannot look at its containers on this host"
+        if [[ -n $out ]]; then
+          log "warning: stack=$s not adopted: $out"
+          echo "gitmops: skipped $s: $out" >&2
+          skipped=$((skipped + 1))
+          continue
+        fi
+      fi
       if [[ -z $(state_get "$s" tree)$(state_get "$s" taken_over) ]]; then
         # Someone else has started what runs here, see data_problem.
         if [[ -z $checked ]]; then
           check_local_daemon
           checked=1
         fi
-        secrets=""
-        [[ ! -e $(stack_dir "$s")/secrets.env ]] || secrets=1
         out=$(unnamed_problem "$s" warn) || out="cannot look at its containers on this host"
         if [[ -n $out ]]; then
           log "warning: stack=$s not adopted: $out"
@@ -1988,6 +2090,10 @@ cmd_adopt() {
       echo "skipped $s (not present in $STACK_ROOT)"
     fi
   done <<<"$listing"
+  if [[ -n $only ]]; then
+    # Says nothing about the other stacks, so last_ok stays.
+    return $((skipped > 0))
+  fi
   # A stack left out for safety still has a problem, so last_ok stays. One that is
   # not on the host yet has none, "run" installs it.
   if ((skipped == 0)); then
@@ -2105,7 +2211,14 @@ main() {
   done
   local cmd=${1:-run}
   case $cmd in
-    run | status | dry-run | adopt | pin) ;;
+    run | status | dry-run | pin) ;;
+    adopt)
+      # An empty name, as from an unset variable, must not mean all stacks.
+      [[ $# -eq 1 || ($# -eq 2 && -n $2) ]] || {
+        usage >&2
+        exit 2
+      }
+      ;;
     *)
       usage >&2
       exit 2
@@ -2117,7 +2230,7 @@ main() {
     run) cmd_run ;;
     status) cmd_status ;;
     dry-run) cmd_dry_run ;;
-    adopt) cmd_adopt ;;
+    adopt) cmd_adopt "${2:-}" ;;
     pin) cmd_pin "${@:2}" ;;
   esac
 }
