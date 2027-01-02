@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Refuses commits that contain passwords or keys, see "Secret check" in README.md.
+if ! command -v gitleaks >/dev/null; then
+  echo "pre-commit: gitleaks is not installed, commit refused" >&2
+  exit 1
+fi
+# gitleaks cannot read a colored diff and would find nothing in it.
+export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'color.diff=false'"
+# Not --verbose: it prints the whole line, and --redact hides only one value in it.
+# --config: GITLEAKS_CONFIG in the environment would replace the rules of this repository.
+exec gitleaks git --staged --redact --no-banner --config .gitleaks.toml \
+  --report-format template --report-template .githooks/report.tmpl --report-path - .
