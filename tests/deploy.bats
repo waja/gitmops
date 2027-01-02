@@ -4,9 +4,10 @@
 
 load test_helper
 
-# calls [STACK]: the compose subcommands so far, "stack:subcommand" in order
+# calls [STACK]: the compose subcommands so far, "stack:subcommand" in order. Without
+# the "config --format json" for a new stack, see move.bats.
 calls() {
-  sed -nE 's/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)* ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
+  sed -nE '/ config --format json$/d; s/^([^ ]+) compose .*docker-compose\.yml -f [^ ]+( --env-file [^ ]+)* ([a-z]+)( .*)?$/\1:\3/p' "$DOCKER_LOG" |
     { grep "^${1:-.*}:" || true; } | paste -sd' '
 }
 
@@ -61,8 +62,9 @@ change() {
   echo 'WAIT_TIMEOUT=7' >>"$T/gitmops.conf"
   COMPOSE_PROJECT_NAME=other gm run
   p="app compose --project-directory $d -p app -f $d/container.conf/docker-compose.yml -f $d/container.conf/production.yml"
-  [ "$(grep -v -e 'compose version$' -e '^stdin ' -e '^- ps ' "$DOCKER_LOG")" = "$p config -q
+  [ "$(grep -v -e 'compose version$' -e '^stdin ' -e '^- ' "$DOCKER_LOG")" = "$p config -q
 $p pull --quiet
+$p config --format json
 $p down --remove-orphans
 $p up -d --wait --wait-timeout 7" ]
 }
@@ -93,10 +95,19 @@ HOOK
   [ -e "$STACK_ROOT/app/container.conf/production.yml" ]
   run gm dry-run
   [[ $output == *"app: would not deploy (changed)"*"commit an empty file"* ]]
+  run gm adopt app
+  [ "$status" -eq 1 ]
+  [[ $output == *"skipped app: "*"commit an empty file"* ]]
+  # one that gitmops does not know yet is only warned about
+  mkdir "$STACK_ROOT/web"
+  add_stack web v1
+  rm "$WORK/hosts/host01/web/container.conf/production.yml"
+  commit_push "web without production.yml"
   run gm adopt
   [ "$status" -eq 0 ]
-  [[ $output == *"warning: stack app: "*"commit an empty file"* ]]
+  [[ $output == *"warning: stack web: "*"commit an empty file"* ]]
   add_stack app v1
+  add_stack web v1
   commit_push "empty production.yml"
   gm run
   [ "$(field app status)" = ok ]
@@ -189,7 +200,7 @@ warn_unset() {
   commit_push init
   COMPOSE_ENV_FILES=other.env gm run
   [ "$(calls)" = "app:config app:pull app:down app:up" ]
-  [ "$(grep -c -- "production.yml --env-file $d/.env --env-file $d/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 4 ]
+  [ "$(grep -c -- "production.yml --env-file $d/.env --env-file $d/secrets.env [cpdu]" "$DOCKER_LOG")" -eq 5 ]
   # without .env in the repo only secrets.env is left
   git -C "$WORK" rm -q hosts/host01/app/container.conf/.env
   commit_push "drop .env"
@@ -234,7 +245,7 @@ warn_unset() {
   run gm run
   [ "$status" -eq 1 ]
   [ "$(grep -c secrets.env "$DOCKER_LOG")" -eq 1 ]
-  [[ $(tail -n 1 "$DOCKER_LOG") == *"--env-file /dev/null config"* ]]
+  [[ $(grep ' compose ' "$DOCKER_LOG" | tail -n 1) == *"--env-file /dev/null config"* ]]
 }
 
 @test "a variable that is not set makes the stack invalid, nothing is restarted" {
@@ -462,7 +473,8 @@ EOF
 @test "nothing is restarted when the running containers cannot be listed" {
   deployed app
   change app v2
-  docker_script - ps 1 0
+  # the first two are for the mounts, before the files are written
+  docker_script - ps 0 0 1 0
   run gm run
   [ "$status" -eq 1 ]
   [[ $output == *"nothing restarted: cannot list the containers on this host"* ]]
@@ -637,9 +649,9 @@ EOF
 @test "a run killed between down and up is made up for, also back on the old tree" {
   deployed app
   change app v2
-  cat >"$DOCKER_MOCK_DIR/hook" <<'HOOK'
+  cat >"$DOCKER_MOCK_DIR/hook" <<HOOK
 #!/usr/bin/env bash
-[[ $2 != up ]] || pkill -9 -f "$T/gitmops.conf"
+[[ \$2 != up ]] || pkill -9 -f "$T/gitmops.conf"
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   run gm run
@@ -656,9 +668,9 @@ HOOK
 
 # killed_between_down_and_up: the next "gm run" dies there
 killed_between_down_and_up() {
-  cat >"$DOCKER_MOCK_DIR/hook" <<'HOOK'
+  cat >"$DOCKER_MOCK_DIR/hook" <<HOOK
 #!/usr/bin/env bash
-[[ $2 != up ]] || pkill -9 -f "$T/gitmops.conf"
+[[ \$2 != up ]] || pkill -9 -f "$T/gitmops.conf"
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   run gm run
@@ -829,7 +841,7 @@ if flock -n "$STATE_DIR/gitmops.lock" true; then echo free; else echo held; fi >
 HOOK
   chmod +x "$DOCKER_MOCK_DIR/hook"
   gm run
-  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 11 held" ]
+  [ "$(sort "$T/lock" | uniq -c | tr -s ' ')" = " 20 held" ]
   flock -n "$STATE_DIR/gitmops.lock" true
 }
 
@@ -970,9 +982,16 @@ EOF
   [ "$(field app status)" = failed ]
   [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
   rm "$STATE_DIR/inflight/app"
+  # without a name adopt cannot know that app was repaired
+  gm adopt >/dev/null
+  [ "$(field app status)" = failed ]
+  [ "$(field _repo last_ok)" = "2026-01-01T00:00:00Z" ]
+  echo "abc app $STACK_ROOT/app" >"$DOCKER_MOCK_DIR/-.ps-id.out"
+  echo '{}' >"$DOCKER_MOCK_DIR/app.config-json.out"
+  gm adopt app >/dev/null
+  [ "$(field app status)" = ok ]
   # db is in the repo but not on the host: that is no problem to report
   gm adopt >/dev/null
-  [ "$(field app status)" = ok ]
   [ "$(field _repo last_ok)" != "2026-01-01T00:00:00Z" ]
   [ "$(field app failed_tree)" = none ]
   : >"$DOCKER_LOG"
@@ -980,14 +999,15 @@ EOF
   [ -z "$(calls app)" ]
 }
 
-@test "dry-run never calls docker" {
+@test "dry-run changes nothing and only reads from docker" {
   deployed app
   change app v2
   git -C "$STATE_DIR/repo" pull -q
-  before=$(snapshot)
+  before=$(snapshot | grep -v "^$DOCKER_LOG ")
   gm dry-run
-  [ "$(snapshot)" = "$before" ]
-  [ ! -s "$DOCKER_LOG" ]
+  [ "$(snapshot | grep -v "^$DOCKER_LOG ")" = "$before" ]
+  [ -s "$DOCKER_LOG" ]
+  [ -z "$(grep -vE '^- (context inspect|ps -a|inspect) ' "$DOCKER_LOG")" ]
 }
 
 @test "dry-run shows a clash of project names" {

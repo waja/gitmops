@@ -52,9 +52,9 @@ echo "If one of them is below /tmp or /var/tmp, move it before gitmops runs agai
 echo "The same page helps if Compose files or DOCKER_HOST use host files there."
 echo "Then run 'systemctl daemon-reload', or systemd may keep using an older gitmops.service."
 
-echo "Installed. gitmops is pre-alpha: deploy is not implemented yet, so do not"
-echo "enable gitmops.timer. To try 'gitmops adopt', 'dry-run' and 'status', copy"
-echo "/etc/gitmops/gitmops.conf.example to gitmops.conf and adjust it."
+echo "Installed. gitmops is pre-alpha: there is no automatic rollback yet, so do"
+echo "not enable gitmops.timer. Copy /etc/gitmops/gitmops.conf.example to"
+echo "gitmops.conf and adjust it, then see 'First run' in the README."
 
 # gitmops.conf is shell code, so it is only searched here and never run. This finds paths
 # that are written out, not variables or symlinks. The hint above covers those.

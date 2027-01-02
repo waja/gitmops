@@ -45,6 +45,36 @@ host paths, publish ports and run privileged containers. Therefore:
   writable only by trusted users. Compose runs as root and reads the files there,
   so whoever can change them can execute commands as root, just like with the
   branch. gitmops does not check these permissions.
+- gitmops deploys only to a Docker daemon that it reaches through a local socket
+  (`unix://`). It writes the files of a stack and reads `secrets.env` on its own host,
+  but bind mounts are paths on the host of the daemon, so any other endpoint is refused.
+  It cannot tell if a local socket is forwarded to another machine: do not do that.
+- A stack that is new on a host does not start with a volume that Compose has labelled
+  for another project or that a container of another project uses, unless the Compose
+  file declares it as `external`. Volumes without a label that no container uses and bind
+  mounts have no owner that gitmops could check.
+- A stack that was moved here from another host in Git starts only after someone has
+  confirmed which service mounts which volume or path where, and on which filesystem
+  (`STATE_DIR/moved/<stack>`). gitmops checks that they exist, not that they hold the right
+  data and all of it. If the stack is started on the new host while the old one still has
+  it in Git, that is no move. The filesystems are checked before `down`, right
+  before `up` and right after it. In between, gitmops keeps these directories open, so
+  that a normal `umount` is refused, also if gitmops is killed while Compose still runs.
+  Not prevented are `umount -l`, a mount on top, the unmount of a filesystem further
+  below such a directory, and the unmount of one that root may not read, such as an NFS
+  share with `root_squash` (gitmops reports that it cannot keep it open): gitmops takes the stack down again if it sees a change after
+  `up`, but until then the stack may have written to the wrong place. If the mount is back
+  by then, or the run was killed, that goes unnoticed. A network share that only stops
+  answering stays mounted, so nothing is written below it. gitmops cannot close this gap,
+  because Docker and not gitmops mounts the directory into the container. An immutable
+  mount point does, except for a mount on top: see "Move a stack to another host" in the
+  README. One case goes unnoticed in any case: the filesystem is mounted below a mount that
+  someone has made private (`mount --make-private`, systemd makes all mounts shared), and
+  it is unmounted while `gitmops.service` starts the stack. The unmount is not refused
+  then, and the service, which has its own view of the mounts, still sees the filesystem
+  while Docker does not. The immutable mount point helps here as well. Nothing is
+  checked later, for example when Docker starts the containers after a reboot, and not for
+  stacks that were not moved.
 - Stack directories whose names do not match `^[a-z0-9][a-z0-9._-]*$` are
   ignored.
 - `STATE_DIR` is `0711` and `state/` is `0755` with `0644` JSON files, so a
@@ -52,6 +82,16 @@ host paths, publish ports and run privileged containers. Therefore:
   backups and the lock file are private to the owner: the lock file must not be
   openable by others, because anyone who can open it could hold the lock and
   block runs. See `docs/state.md`.
+- File sync makes `container.conf/` the same as in Git, so data of a container in there
+  would be lost. gitmops looks at the mounts of all containers before it writes, and again
+  right before `rsync`, also when it puts old files back. It refuses if a container may
+  write to a directory there, or if a file in use is not from Git. In the moment between
+  the last look and `rsync`, a container that is only just being created is not seen, and
+  neither is a change to a single file from Git that a container may write to. Mount such
+  files read-only. For a moved stack, gitmops reads the mounts from the Compose files only
+  after the sync: if it refuses then, files in `container.conf/` that are not from Git were
+  away until it has put them back, after an interruption until the next run. See "Data in
+  container.conf" in the README.
 - File sync writes with `rsync --delete`, so it refuses a symlinked
   `STATE_DIR`, `STATE_DIR/backups`, `STATE_DIR/backups/<stack>`, stack
   directory or `container.conf`.

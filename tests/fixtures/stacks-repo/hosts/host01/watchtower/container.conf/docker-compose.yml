@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+services:
+  watchtower:
+    image: nickfedor/watchtower:1.26.0
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ}
+      # Only containers with the label com.centurylinklabs.watchtower.enable=true.
+      WATCHTOWER_LABEL_ENABLE: "true"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

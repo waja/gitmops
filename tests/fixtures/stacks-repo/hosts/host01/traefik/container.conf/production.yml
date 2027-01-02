@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+services:
+  traefik:
+    ports:
+      - "${HTTP_PORT}:80"
