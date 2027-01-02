@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The default rules find keys and tokens but few simple passwords. The rules
+# below go by the name of a variable instead, whatever its value looks like.
+# False alarm? Append "# gitleaks:allow" to the line.
+title = "stacks repository"
+
+[extend]
+useDefault = true
+
+# In these rules the "secret" starts at the separator, "=" or ":". Otherwise the exceptions of the default
+# rules apply, which let through values such as "truelove1", "aaaa" or "$ecret".
+# Compose turns "$$" into "$": "$${X}" is a reference for the shell in the container. Without braces it
+# only counts as one in a command, elsewhere "$$X" could be a password.
+# \x{FEFF} is the byte order mark that some editors put at the start of a file.
+[[rules]]
+id = "secret-variable"
+description = "Value for a variable that is named like a secret, move it to secrets.env"
+regex = '''(?im)^\x{FEFF}?[ \t]*(?:#[# \t]*)?(?:-[ \t]*)?(?:export[ \t]+)?["']?[a-z0-9_.-]*(?:pass|pwd|_pw|pw\b|secret|token|key|cred|salt)[a-z0-9_.-]*["']?[ \t]*([=:][ \t]*(?:"[^"\r\n]|'[^'\r\n]|[^\s"'#])[^\r\n]*|=#[^\r\n]+)'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value, switches, dots as a placeholder"
+regexes = [
+  '''^[=:]\s*["']?\${1,2}\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}["']?(?:\s+#.*)?\s*$''',
+  '''^[=:]\s*"?\$[A-Z_][A-Z0-9_]*"?(?:\s+#.*)?\s*$''',
+  '''(?i)^[=:]\s*["']?(?:true|false)["']?(?:\s+#.*)?\s*$''',
+  '''^[=:]\s*\.{3}\s*$''',
+]
+
+[[rules.allowlists]]
+description = "Path of a secret file, not the secret, and volumes such as keys:/keys"
+regexTarget = "match"
+regexes = [
+  '''(?i)^[^=:]*_FILE["']?[ \t]*[=:][ \t]*["']?(?:\.{0,2}/|\$\{)''',
+  '''^\s*(?:#[# \t]*)?-[ \t]*["']?[A-Za-z0-9_.-]+:/''',
+]
+
+# YAML also allows the value, or the rest of a quoted one, on the next line,
+# also after empty lines and comments.
+# A ":" in a comment does not make it a key.
+[[rules]]
+id = "secret-on-next-line"
+description = "Value for a variable that is named like a secret, move it to secrets.env"
+regex = '''(?im)^\x{FEFF}?[ \t]*["']?[a-z0-9_.-]*(?:pass|pwd|_pw|pw\b|secret|token|key|cred|salt)[a-z0-9_.-]*["']?[ \t]*(:[ \t]*(?:["'][ \t]*|#[^\r\n]*)?\r?\n(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*[ \t]+[^\s#][^\r\n]*)'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "Lists, nested or following keys, references without a default value, switches"
+regexes = [
+  '''\n[ \t]+-(?:\s|$)''',
+  '''\n[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'#]\S*?(?:[ \t]+[^\s#]\S*?)*?)[ \t]*:(?:\s|$)''',
+  '''\n[ \t]+["']?(?:\${1,2}\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\$[A-Z_][A-Z0-9_]*)["']?(?:\s+#.*)?\s*$''',
+  '''(?i)\n[ \t]+["']?(?:true|false)["']?(?:\s+#.*)?\s*$''',
+]
+
+[[rules.allowlists]]
+description = "Path of a secret file, not the secret"
+regexTarget = "match"
+regexes = ['''(?i)^[^=:]*_FILE["']?[ \t]*:[ \t]*(?:["'][ \t]*|#[^\r\n]*)?\r?\n(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*[ \t]+["']?(?:\.{0,2}/|\$\{)''']
+
+# The first rule needs the name at the start of a line. This one is for lists and
+# maps on one line, such as ["PORT=80", "DB_PASSWORD=x"] and {DB_PASSWORD: x}.
+[[rules]]
+id = "secret-in-list"
+description = "Value for a variable that is named like a secret, move it to secrets.env"
+regex = '''(?i)(?:[\[,]|(?:^|[^$])\{)[ \t]*["']?[a-z0-9_.-]*(?:pass|pwd|_pw|pw\b|secret|token|key|cred|salt)[a-z0-9_.-]*["']?[ \t]*([=:][ \t]*(?:"[^"\r\n]+|'[^'\r\n]+|(?:\$\{[^}\r\n]*\}|[^\s"',\]}])+))'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value, switches"
+regexes = [
+  '''^[=:][ \t]*["']?(?:\${1,2}\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\$[A-Z_][A-Z0-9_]*)$''',
+  '''(?i)^[=:][ \t]*["']?(?:true|false)$''',
+]
+
+[[rules.allowlists]]
+description = "Path of a secret file, not the secret, and volumes such as keys:/keys"
+regexTarget = "match"
+regexes = [
+  '''(?i)^[^$]?[^=:]*_FILE["']?[ \t]*[=:][ \t]*["']?(?:\.{0,2}/|\$\{)''',
+  '''^[\[,][ \t]*["']?[A-Za-z0-9_.-]+:/''',
+]
+
+# An assignment further on in the line, such as sh -c "DB_PASSWORD=x exec app". It
+# starts at the space or the separator, so that a reference right before it does not hide it.
+[[rules]]
+id = "secret-in-shell-command"
+description = "Value for a variable that is named like a secret, move it to secrets.env"
+regex = '''(?i)(?:[ \t]+|[;|(]|&&)["']?[a-z0-9_]*(?:pass|pwd|_pw|pw\b|secret|token|key|cred|salt)[a-z0-9_]*(=\\?(?:"[^"\r\n]+|'[^'\r\n]+|(?:\$\{[^}\r\n]*\}|[^\s"',;\]}])+))'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value, switches, files that are read, dots as a placeholder"
+regexes = [
+  '''^=\\?["']?(?:\${1,2}\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\${1,2}[A-Z_][A-Z0-9_]*)\\?$''',
+  '''(?i)^=\\?["']?(?:true|false)\\?$''',
+  '''^=\\?["']?\${1,2}\(cat(?:[ \t]+/[^\s"')]+\)\\?)?$''',
+  '''^=\.{3}$''',
+]
+
+[[rules.allowlists]]
+description = "Path of a secret file, not the secret"
+regexTarget = "match"
+regexes = ['''(?i)^.[^=]*_FILE=\\?["']?(?:\.{0,2}/|\${1,2}\{)[^=]*$''']
+
+[[rules]]
+id = "password-in-command"
+description = "Password as a command line option, use a variable from secrets.env"
+regex = '''(?i)--[a-z0-9-]*(?:pass|pwd|secret|token|cred|(?:api|access|auth|encryption|master)-?key)[a-z0-9-]*((?:=|["']?(?:,[ \t]*|[ \t]+|[ \t]*,?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?))\\?(?:"[^"\r\n]+|'[^'\r\n]+|(?:\$\{[^}\r\n]*\}|[^\s"'])(?:\$\{[^}\r\n]*\}|[^\s"',\]])*))'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value, and options without a value"
+regexes = [
+  '''^(?:=|["']?(?:,[ \t]*|[ \t]+|[ \t]*,?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?))\\?["']?(?:\${1,2}\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\${1,2}[A-Z_][A-Z0-9_]*)\\?$''',
+  '''^["']?(?:,[ \t]*|[ \t]+|[ \t]*,?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?)["']?-(?:[^ \t]|$)''',
+  '''\n[ \t]*(?:[\]}#]|[A-Za-z0-9_.-]+:$)''',
+]
+
+[[rules.allowlists]]
+description = "Path of a secret file, not the secret"
+regexTarget = "match"
+regexes = ['''(?i)^--[a-z0-9-]*-file\b''']
+
+# Short options differ per program, so only those common in health checks. The
+# arguments may also be the items of a list, one per line.
+[[rules]]
+id = "password-in-short-option"
+description = "Password as a command line option, use a variable from secrets.env"
+regex = '''\b(?:(?:mysql|mariadb)[a-z-]*(?:["' \t][^\r\n]*?)?(?:\r?\n[ \t]*[-"'][^\r\n]*?)*?(?:["' \t]|\r?\n[ \t]*["'])-p|redis-cli(?:["' \t][^\r\n]*?)?(?:\r?\n[ \t]*[-"'][^\r\n]*?)*?(?:["' \t]|\r?\n[ \t]*["'])-a["']?(?:[ \t]*,[ \t]*|[ \t]+|[ \t]*,?[ \t]*\r?\n[ \t]*(?:-[ \t]+)?))(\\?(?:"[^"\r\n]+|'[^'\r\n]+|(?:\$\{[^}\r\n]*\}|[^\s"',\]])+))'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value"
+regexes = ['''^\\?["']?(?:\${1,2}\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\${1,2}[A-Z_][A-Z0-9_]*)\\?$''']
+
+[[rules.allowlists]]
+description = 'Only "-p", which asks for the password'
+regexTarget = "match"
+regexes = ['''^(?:mysql|mariadb)(?s:.*)["' \t]-p["'](?:[ \t]*[,\]]|[ \t]+#)[^"'\r\n]*$''']
+
+[[rules]]
+id = "password-in-url"
+description = "Password in a URL, move it to secrets.env"
+regex = '''(?i)[a-z][a-z0-9+.-]*://[^\s:/?#@]*(:(?:\$\{[^}\r\n]*\}|[^\s@/])+)@'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "References without a default value"
+regexes = ['''^:(?:\${1,2}\{[A-Za-z0-9_]+(?::?\?[^}]*|:?-)?\}|\$[A-Z_][A-Z0-9_]*)$''']
+
+[[rules]]
+id = "password-hash"
+description = "Password hash, for example from htpasswd"
+regex = '''\$(?:apr1|2[aby]|5|6)\$[^\s"']{8,}'''
+
+[[rules]]
+id = "secrets-env"
+description = "secrets.env stays on the host"
+path = '''(^|/)secrets\.env[^/]*$'''
